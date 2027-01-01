@@ -1,0 +1,38 @@
+# Local workspace and visual brainstorming state (includes ephemeral credentials)
+.superpowers/
+.playwright-cli/
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.p12
+*.key
+*.local.json
+
+# Dependencies, bundles, installers, and test output
+node_modules/
+out/
+dist/
+release/
+coverage/
+test-results/
+playwright-report/
+.vite/
+.cache/
+*.tsbuildinfo
+*.log
+*.blockmap
+
+# Local news data, profiles, and SQLite journals
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+userData/
+test-user-data/
+Thumbs.db
+Desktop.ini
+.DS_Store

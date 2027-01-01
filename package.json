@@ -1,0 +1,60 @@
+{
+  "name": "zhaowen",
+  "productName": "朝闻",
+  "version": "1.0.0",
+  "description": "朝闻 · 本机运行的个人资讯阅读器",
+  "author": "Zhaowen",
+  "repository": "github:C-i-Q/zhaowen",
+  "private": true,
+  "type": "module",
+  "main": "out/main.cjs",
+  "engines": {
+    "node": ">=24.14.0"
+  },
+  "overrides": {
+    "glob@14": "15.0.21",
+    "tar@7": "8.2.4",
+    "minimatch@>=7 <11.0.8": "11.0.33",
+    "semver@7": "7.8.6"
+  },
+  "scripts": {
+    "format": "prettier --write src tests scripts",
+    "format:check": "prettier --check src tests scripts",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/test.mjs",
+    "build": "node scripts/build.mjs",
+    "start": "npm run build && electron .",
+    "test:desktop": "node tests/desktop/run.mjs",
+    "test:live": "node tests/desktop/reading.mjs --live",
+    "test:catalog": "node tests/desktop/catalog.mjs",
+    "test:sources": "node tests/desktop/sources.mjs",
+    "test:windows": "node tests/desktop/windows.mjs",
+    "test:packaged": "node tests/desktop/packaged.mjs",
+    "dist:source": "node scripts/source-archive.mjs",
+    "dist:win": "npm run typecheck && npm run build && node scripts/ensure-electron.mjs && electron-builder --win nsis zip --x64 --publish never && node scripts/release.mjs"
+  },
+  "devDependencies": {
+    "@electron/asar": "4.3.4",
+    "@resvg/resvg-js": "2.6.2",
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "7zip-bin": "5.2.0",
+    "electron": "45.8.3",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "fast-xml-parser": "5.12.2",
+    "htmlparser2": "12.0.0",
+    "image-size": "2.4.0",
+    "ipaddr.js": "2.5.0",
+    "js-yaml": "4.3.3",
+    "lucide-react": "1.98.0",
+    "playwright": "1.66.1",
+    "png-to-ico": "3.0.2",
+    "prettier": "3.10.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "7.1.2",
+    "zod": "4.6.7"
+  }
+}

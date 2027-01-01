@@ -1,0 +1,42 @@
+appId: cn.zhaowen.reader
+productName: 朝闻
+directories:
+  output: release
+artifactName: 'Zhaowen-${version}-${arch}.${ext}'
+asar: true
+files:
+  - out/**/*
+  - package.json
+  - '!**/node_modules/**'
+npmRebuild: false
+electronDist: node_modules/electron/dist
+afterPack: scripts/after-pack.cjs
+electronLanguages:
+  - zh-CN
+  - en-US
+compression: normal
+win:
+  icon: out/zhaowen.ico
+  executableName: 朝闻
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: zip
+      arch: [x64]
+nsis:
+  guid: b5eaa028-6449-5713-9fc8-efe9f02820d6
+  oneClick: false
+  perMachine: false
+  allowElevation: false
+  packElevateHelper: false
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  runAfterFinish: false
+  shortcutName: 朝闻
+  artifactName: 'Zhaowen-Setup-${version}-${arch}.${ext}'
+  installerLanguages: [zh_CN, en_US]
+  language: '2052'
+  differentialPackage: false
+publish: null

@@ -1,0 +1,175 @@
+.sv-panel {
+  width: 100%;
+  max-width: 680px;
+  min-width: 0;
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.sv-panel .sv-intro {
+  margin: 0 0 14px;
+}
+
+.sv-panel .sv-block {
+  padding: 18px 0;
+}
+
+.sv-block:last-child {
+  border-bottom: 0;
+}
+
+.sv-block h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.sv-section-heading {
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-bottom: 10px;
+}
+
+.sv-section-heading h3 {
+  margin: 0;
+}
+
+.sv-state {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.sv-fields {
+  display: grid;
+  gap: 10px;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.sv-fields .field {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sv-fields .field :is(input, select) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.sv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 10px 14px;
+  align-items: start;
+}
+
+.sv-switches,
+.sv-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.sv-switches .row {
+  width: fit-content;
+}
+
+.sv-fields .row {
+  justify-self: start;
+}
+
+.sv-fields .sv-numeric {
+  max-width: 168px;
+}
+
+.sv-panel .sv-hint {
+  margin: 0;
+}
+
+.sv-panel .sv-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 10px;
+  border-inline-start: 2px solid var(--green);
+  background: var(--mint);
+  color: var(--ink);
+}
+
+.sv-note svg {
+  flex: 0 0 auto;
+  margin-top: 3px;
+  color: var(--green);
+}
+
+.sv-note + .sv-note {
+  margin-top: 8px;
+}
+
+.sv-credential {
+  display: grid;
+  gap: 4px;
+}
+
+.sv-key-state {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.sv-actions {
+  margin-top: 3px;
+}
+
+.sv-feedback {
+  margin: 8px 0 0;
+  color: var(--green);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.sv-feedback[role='alert'] {
+  color: #9b392e;
+}
+
+.sv-last {
+  display: grid;
+  gap: 2px;
+  margin: 14px 0 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.sv-last span {
+  color: var(--muted);
+}
+
+.sv-usage {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sv-usage li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.sv-usage strong {
+  color: var(--ink);
+}
