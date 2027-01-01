@@ -2,6 +2,43 @@
 
 仓库：[C-i-Q/zhaowen](https://github.com/C-i-Q/zhaowen) · [正式版列表](https://github.com/C-i-Q/zhaowen/releases) · [验收记录](verification.md) · [发布流程](releasing.md)。开发以 `main` 为基线。单元测试和桌面验收使用独立资料库，工程临时记录保存在忽略目录 `test-results/`。早期设计和实施清单保留原始文件名。
 
+## 2027-01-01 · 首个正式版 v1.0.0
+
+- **发布于** 2027-01-01 21:31:06（北京时间，UTC+8）。[Release 页面](https://github.com/C-i-Q/zhaowen/releases/tag/v1.0.0) · [发布源码](https://github.com/C-i-Q/zhaowen/tree/v1.0.0) · [提交 `2efb2cc`](https://github.com/C-i-Q/zhaowen/commit/2efb2cc41035e7f0ad900de91098ec7dd26a0e83)。`main` 后续允许追加验收记录和改进；已发布标签保持原位。
+- **构建方式**：在 Windows x64 隔离目录中按锁文件执行 `npm.cmd ci`，使用 `ZHAOWEN_REPOSITORY=C-i-Q/zhaowen` 打包，通过 GitHub CLI 先传草稿、核对摘要，再公开为最新正式版。源码清单 110 个文件，远端 Git 对象与本地清单逐项一致。应用预设 `ecnu-plus`，无共享凭据。
+- **运行验证**：269 项 Node 测试通过，0 跳过；类型检查、格式、真实桌面窗口、五种尺寸和安装包解包验收通过。已验证正式窗口读取默认 5 个来源共 150 条、重启离线打开收藏和追踪。完整目录联网复测时 The Verge 和 TechCrunch 曾超时，单独复测分别取得 10 和 20 条。
+- **公开验证**：匿名克隆 `v1.0.0` 得到上述提交。匿名查询 `releases/latest` 返回 200，目标为 `v1.0.0`，非草稿、非预发布。正式应用的「检查更新」显示「已是最新正式版」。隔离的旧版本号测试正确识别到可安装的 `1.0.0`。从公开链接重新下载的三个文件均与本地 SHA-256 一致，NSIS 和 ZIP 内容完整性检查通过。未在日常用户环境执行安装或重启。
+- **已知限制**：用 `0.9.9` 作为隔离测试版本号时，更新模块两次查询发布信息均返回 200；直连 `release-assets.githubusercontent.com` 获取安装包时，复测到 600 秒后只收到 6,191,051 字节并超时，未执行安装。相同公开 URL 经系统下载工具取回完整安装包用时约 10 秒。遇到这种情况可从 Release 页面手动下载核对。线上跨版本自动升级仍需复验。
+
+| 已发布附件 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| [Zhaowen-Setup-1.0.0-x64.exe](https://github.com/C-i-Q/zhaowen/releases/download/v1.0.0/Zhaowen-Setup-1.0.0-x64.exe) | 103,394,032 | `8fc58249194ea04f2a27baf3cabb7455efa9088d140f8675eb6e9f2ff51b3158` |
+| [Zhaowen-1.0.0-x64.zip](https://github.com/C-i-Q/zhaowen/releases/download/v1.0.0/Zhaowen-1.0.0-x64.zip) | 142,394,825 | `21ecaa3dd50bf77c3d5da2ce605d2202096850a45badf16294b1f0797b611a81` |
+| [SHA256SUMS.txt](https://github.com/C-i-Q/zhaowen/releases/download/v1.0.0/SHA256SUMS.txt) | 182 | `5ad91ab7869c675f5a46a1e9fef2c8f40c501d32d192a5c0b7f868ad7df2e538` |
+
+### 性能基线（单次短时采样）
+
+用公开 ZIP 中的 `朝闻.exe` 和隔离用户目录，调用 `tests/desktop/reading.mjs` 的 `seed()` 写入 50 条测试记录，关闭自动采集、配图和模型，保留默认硬件加速，100% 缩放。从 Playwright 发起启动到首页第一条报道可见用时 599 毫秒。用 `app.getAppMetrics()` 列出的 4 个进程 ID 读取 Windows `WorkingSetPrivate` 并求和，CPU 按进程累计 CPU 时间之差除以采样时长和逻辑处理器数计算。
+
+| 状态 | 采样时间 | 四次私有工作集总量（MiB） | 平均 CPU |
+| --- | ---: | --- | ---: |
+| 首页可见，包含启动后初期 | 15.8 秒 | 128、128、29、29 | 0.352% |
+| 关闭窗口后保留在托盘 | 13.5 秒 | 33、33、33、33 | 0.014% |
+
+工作集会受 Windows 内存回收影响。以上仅用于复现测试条件，不能推断长期运行的平均内存或采集、译文和配图并发时的峰值。
+
+## 下次继续优化
+
+从 `main` 开始，先看 `git status --short --branch` 和 `git log -3 --oneline`。复现首版时使用 `v1.0.0` 标签，重新发布时递增版本号并更新锁文件。下列是可选的改进方向，尚未排期。
+
+1. **更新下载可靠性**（`src/main/updates.ts`、`src/main/network.ts`、`tests/updates.test.ts`）：本次 GitHub API 可访问，直连发布附件时偶有断连或超时，系统下载工具可成功取回。考虑增加失败后手动下载入口、受控重试与更清楚的超时提示，继续校验仓库、重定向、版本、长度和 SHA-256。下一版用真实 `1.0.0` 走一次完整的在线安装与重启。
+2. **轻量化**（`src/main/index.ts`、`src/renderer/App.tsx`、`src/main/media.ts`）：首版安装包约 98.6 MiB、ZIP 约 135.8 MiB，整目录约 313 MiB。比较下一版时固定数据量、图片开关、缩放和网络状态，分别记录启动耗时、首页静置、托盘静置、采集及批译过程的 CPU 和私有工作集。保留托盘定时刷新与唤醒补抓。
+3. **系统验收与发布自动化**：在独立 Windows 用户或虚拟机上验证自启、系统通知、睡眠恢复、安装覆盖及卸载。当前可手动发布；自动发布定义是 [工作流模板](../.github/windows-release.yml)，需要有工作流写入权限的维护者启用。Windows 代码签名尚待配置。
+
+### 下一次发布的记录格式
+
+每次记录版本、发布时间、源码提交、变更及迁移说明、测试命令与结果、下载地址、附件字节数及校验值、未验证事项。涉及用户数据时只写可公开的测试结论。
+
 ## 进度
 
 - [x] Electron 本地加载、严格类型、隔离预加载、可复现构建
@@ -14,7 +51,7 @@
 - [x] 追踪、简报、历史、检索、提醒、调度、托盘和登录启动（未修改日常自启，未进行真实系统睡眠）
 - [x] 外文按篇自动翻译、切换原文和缓存；ChatECNU 真实公开摘录核对
 - [x] 左下角版本、GitHub 检查、资源摘要和中断处理
-- [x] 一键安装重启及隔离更新验收（临时升级包与本地发布响应，未在用户仓库发布）
+- [x] 一键安装重启及隔离更新验收（本地临时升级包）；公开 `v1.0.0` 已发布并核对，临时版本未对外发布
 - [x] 真实窗口测试、终审、签名状态和安全边界检查（安装程序及主程序未签名）
 - [x] x64 安装包与完整 ZIP、离线重启、用户说明
 
