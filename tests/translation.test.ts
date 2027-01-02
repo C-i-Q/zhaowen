@@ -224,6 +224,274 @@ function cloudConfig() {
   return { ...defaultProvider, enabled: true }
 }
 
+test('官方双路模型遵守服务器给出的限流秒数和日期；无效提示维持 15 分钟退避', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'cw-cooldown-'))
+  t.after(() => rmSync(folder, { recursive: true, force: true }))
+  const start = Date.parse('2027-01-02T09:00:00Z')
+  let now = start
+  t.mock.method(Date, 'now', () => now)
+  for (const [header, minutes] of [
+    ['3600', 60],
+    [new Date(start + 1800_000).toUTCString(), 30],
+    ['invalid', 15],
+  ] as const) {
+    now = start
+    const db = new Library(':memory:')
+    t.after(() => db.close())
+    const id = db.ingest('nasa', [sample]).newIds[0]
+    const origin = db.story(id)!.origins[0]
+    let calls = 0
+    const svc = new Services(db, new Vault(folder, memory), async url => {
+      calls++
+      if (calls === 1) return { ...response(url, {}), status: 429, headers: { 'retry-after': header } }
+      return response(url, { ...cn, ref: origin.id })
+    })
+    t.after(() => svc.close())
+    svc.saveProvider({ slot: 'ai', config: cloudConfig(), key: randomUUID() })
+    await assert.rejects(() => svc.translate(origin.id), /限流/)
+    now = start + minutes * 60_000 - 1
+    await assert.rejects(() => svc.translate(origin.id), /限流/)
+    assert.equal(calls, 1, header)
+    now++
+    assert.equal((await svc.translate(origin.id)).title, cn.title)
+    assert.equal(calls, 2)
+  }
+})
+
+test('批译进行中点单篇翻译会加入同一请求，只为读者实际打开的文章加载详情', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'cw-join-'))
+  const db = new Library(':memory:')
+  let calls = 0
+  let unblock!: () => void
+  let started!: () => void
+  const inFlight = new Promise<void>(resolve => {
+    started = resolve
+  })
+  const hold = new Promise<void>(resolve => {
+    unblock = resolve
+  })
+  const svc = new Services(db, new Vault(folder, memory), async (url, options) => {
+    calls++
+    const input = JSON.parse(JSON.parse(options!.body!).messages[1].content)
+    started()
+    await hold
+    return response(url, { items: input.items.map(({ id }: { id: string }) => ({ ref: id, ...cn })) })
+  })
+  t.after(() => {
+    svc.close()
+    db.close()
+    rmSync(folder, { recursive: true, force: true })
+  })
+  svc.saveProvider({ slot: 'ai', config: cloudConfig(), key: randomUUID() })
+  const ids = db.ingest('nasa', [
+    sample,
+    { ...sample, externalId: 'second', url: 'https://example.org/second', title: 'A second observation 12' },
+  ]).newIds
+  const origin = db.story(ids[0])!.origins[0]
+  const reads = t.mock.method(db, 'owner')
+  const batch = svc.translatePending(ids, () => {}, new AbortController().signal)
+  await inFlight
+  const manual = svc.translate(origin.id)
+  unblock()
+  assert.equal((await manual).title, cn.title)
+  assert.equal((await batch).translated, 2)
+  assert.equal(calls, 1)
+  assert.equal(reads.mock.callCount(), 1)
+})
+
+test('刷新时官方 ecnu-plus 同时翻译两批，其他服务保持串行；每轮仍只取 48 篇', async t => {
+  for (const [config, expected] of [
+    [cloudConfig(), 2],
+    [{ ...cloudConfig(), baseUrl: 'https://example.org/v1' }, 1],
+    [{ ...cloudConfig(), model: 'ecnu-max' }, 1],
+  ] as const) {
+    const db = new Library(':memory:')
+    t.after(() => db.close())
+    const folder = mkdtempSync(join(tmpdir(), 'cw-parallel-'))
+    t.after(() => rmSync(folder, { recursive: true, force: true }))
+    let active = 0,
+      peak = 0
+    const svc = new Services(db, new Vault(folder, memory), async (url, o) => {
+      peak = Math.max(peak, ++active)
+      await new Promise(resolve => setImmediate(resolve))
+      active--
+      const input = JSON.parse(JSON.parse(o!.body!).messages[1].content).items
+      return response(url, {
+        items: input.map(({ id }: { id: string }) => ({
+          ref: id,
+          title: '测试译文',
+          excerpt: '已翻译的段落。',
+        })),
+      })
+    })
+    svc.saveProvider({ slot: 'ai', config, key: randomUUID() })
+    const ids = db.ingest(
+      'nasa',
+      Array.from({ length: 53 }, (_, i) => ({
+        ...sample,
+        externalId: `id-${i}`,
+        url: `https://example.org/number/${i}`,
+        title: `Story ${i}`,
+        excerpt: 'A short sentence.',
+      })),
+    ).newIds
+    const ownerReads = t.mock.method(db, 'owner')
+    const notified: string[] = []
+    const report = await svc.translatePending(
+      ids,
+      (_label, _done, _total, refs?: string[]) => {
+        if (refs) notified.push(...refs)
+      },
+      new AbortController().signal,
+    )
+    assert.equal(peak, expected)
+    assert.equal(report.translated, 48)
+    assert.equal(db.usage()[0]?.calls, 8)
+    assert.equal(ownerReads.mock.callCount(), 0, '没有手动加入批次时，不应为每篇译文重建全文和评分')
+    assert.equal(new Set(notified).size, 48)
+    assert.ok(notified.every(ref => db.origin(ref)?.translation?.ref === ref))
+  }
+})
+
+test('社区自动翻译原帖和外文评论，和新闻共享两个名额，复用缓存，仅补译变更的内容', async t => {
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  const folder = mkdtempSync(join(tmpdir(), 'cw-post-'))
+  t.after(() => rmSync(folder, { recursive: true, force: true }))
+  const bodies: string[] = []
+  let active = 0,
+    peak = 0
+  const svc = new Services(db, new Vault(folder, memory), async (url, o) => {
+    peak = Math.max(peak, ++active)
+    const input = JSON.parse(JSON.parse(o!.body!).messages[1].content).items as {
+      id: string
+      excerpt: string
+    }[]
+    bodies.push(o!.body!)
+    await new Promise(resolve => setImmediate(resolve))
+    active--
+    return response(url, {
+      items: input.toReversed().map(({ id, excerpt }) => ({
+        ref: id,
+        title: '中文标题',
+        excerpt: excerpt === 'English post' ? '英文帖子' : '英文评论',
+      })),
+    })
+  })
+  assert.equal(typeof svc.translateDiscussion, 'function')
+  const stored = db.ingest('x', [
+    { title: '中文标题', excerpt: '', externalId: '11', url: 'https://x.com/somebody/status/9832' },
+  ]).newIds[0]
+  const id = db.story(stored)!.origins[0].id
+  const data = {
+    platform: 'Hacker News',
+    status: 'ready' as const,
+    post: { author: 'privateAuthor', text: 'English post' },
+    comments: [
+      { author: 'otherUser', text: 'That is interesting!' },
+      { author: 'reader', text: '本条中文不需要翻译。' },
+      { author: 'reader', text: 'https://example.org/only-a-link' },
+    ],
+  }
+  const run = (online = true) => svc.translateDiscussion(id, data, online)
+  await run()
+  assert.equal(bodies.length, 0)
+  svc.saveProvider({ slot: 'ai', config: cloudConfig(), key: randomUUID() })
+  const items = db.ingest(
+    'nasa',
+    Array.from({ length: 12 }, (_, i) => ({
+      ...sample,
+      title: `Test ${i}`,
+      excerpt: 'Short news.',
+      externalId: `post-${i}`,
+      url: `https://example.org/number/${i}`,
+    })),
+  ).newIds
+  const [batch, first, second] = await Promise.all([
+    svc.translatePending(items, () => {}, new AbortController().signal),
+    run(),
+    run(),
+  ])
+  assert.equal(batch.translated, 12)
+  assert.deepEqual(first, second)
+  assert.equal(peak, 2)
+  assert.equal(bodies.length, 3)
+  assert.deepEqual(first.translations, [
+    { original: 'English post', text: '英文帖子' },
+    { original: 'That is interesting!', text: '英文评论' },
+  ])
+  assert.doesNotMatch(bodies.join(''), /privateAuthor|otherUser|本条中文|only-a-link|somebody|Hacker News/)
+  assert.deepEqual((await run(false)).translations, first.translations)
+  data.comments[0].text = 'Updated answer'
+  assert.equal((await run(false)).translations.length, 1)
+  await run()
+  assert.equal(bodies.length, 4)
+  assert.doesNotMatch(bodies.at(-1)!, /English post/)
+  db.updatePrefs({ autoTranslate: false })
+  data.comments[0].text = 'New reply'
+  await run()
+  assert.equal(bodies.length, 4)
+  db.updatePrefs({ autoTranslate: true })
+  db.changeSource('x', { enabled: false })
+  await run()
+  assert.equal(bodies.length, 4)
+})
+
+test('并发快照新增回复不重译同一原帖；队列等待期间关闭自动翻译或停用来源即取消待发请求', async t => {
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  const dir = mkdtempSync(join(tmpdir(), 'cw-read-queue-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const sent: string[] = []
+  const svc = new Services(db, new Vault(dir, memory), async (url, o) => {
+    const input = JSON.parse(JSON.parse(o!.body!).messages[1].content).items as {
+      id: string
+      excerpt: string
+    }[]
+    sent.push(...input.map(i => i.excerpt))
+    await new Promise(resolve => setImmediate(resolve))
+    return response(url, { items: input.map(i => ({ ref: i.id, title: '中文', excerpt: '已翻译' })) })
+  })
+  svc.saveProvider({ slot: 'ai', config: cloudConfig(), key: randomUUID() })
+  const origins = db
+    .ingest(
+      'x',
+      Array.from({ length: 4 }, (_, i) => ({
+        externalId: String(i + 1),
+        url: `https://x.com/reader/status/${i + 1}`,
+        title: `中文标题 ${i}`,
+        excerpt: '',
+      })),
+    )
+    .newIds.map(id => db.story(id)!.origins[0])
+  const read = (i: number, text: string, more = false) =>
+    svc.translateDiscussion(
+      origins[i].id,
+      {
+        platform: 'Hacker News',
+        status: 'ready',
+        post: { author: 'one', text },
+        comments: more ? [{ author: 'two', text: 'Added reply' }] : [],
+      },
+      true,
+    )
+  const [, next] = await Promise.all([read(0, 'Thread'), read(0, 'Thread', true)])
+  const overlap = sent.splice(0)
+  for (const action of ['auto', 'source']) {
+    db.updatePrefs({ autoTranslate: true })
+    db.changeSource('x', { enabled: true })
+    const all = Promise.all([read(1, 'One ' + action), read(2, 'Two ' + action), read(3, 'Queued ' + action)])
+    if (action === 'auto') db.updatePrefs({ autoTranslate: false })
+    else db.changeSource('x', { enabled: false })
+    await all
+  }
+  assert.deepEqual(
+    { overlap, sent },
+    { overlap: ['Thread', 'Added reply'], sent: ['One auto', 'Two auto', 'One source', 'Two source'] },
+  )
+  assert.equal(next.translations.length, 2)
+})
+
 test('首批单稿译文无效，后批仍可入库，失败条目保留原稿且不立即重试', async t => {
   const db = new Library(':memory:')
   t.after(() => db.close())

@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { Bookmark, ChevronRight, Newspaper, X } from 'lucide-react'
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { Bookmark, ChevronRight, MessageCircle, Newspaper, X } from 'lucide-react'
 import type { Action, Story, Origin, State } from '../shared/types.ts'
-import { localDay, shortExcerpt, clock } from '../shared/edition.ts'
+import { localDay, previewText, clock } from '../shared/edition.ts'
 
 export const api = window.zhaowen
 export const monthDay = (time: number) => {
@@ -25,7 +25,7 @@ export const when = (o: Origin) =>
       ? monthDay(o.publishedAt)
       : shortDate(o.publishedAt)
     : `${shortDate(o.discoveredAt)} 发现`
-export const summary = (s: Story) => shortExcerpt(s.excerpt)
+export const summary = (s: Story) => previewText(s)
 export function messageOf(e: unknown) {
   if (e instanceof Error || (e && typeof e === 'object' && 'message' in e))
     return String(e.message)
@@ -133,11 +133,13 @@ export function SourceMark({ origin }: { origin: Origin }) {
 }
 export function Byline({ story, date = false }: { story: Story; date?: boolean }) {
   const o = story.origins[0]
+  const count = new Set(story.origins.map(x => x.sourceId)).size
   return (
     <div className="byline">
       <SourceMark origin={o} />
       <span className="source-label">{o.sourceName}</span>
-      {story.origins.length > 1 && <span>等 {new Set(story.origins.map(x => x.sourceId)).size} 个来源</span>}
+      {count > 1 && <span>等 {count} 个来源</span>}
+      {(o.kind === 'D' || o.kind === 'E') && <span className="post-kind">社区帖</span>}
       {date && (
         <>
           <span className="thin-rule" />
@@ -238,24 +240,36 @@ export function BookmarkButton({ story, act }: { story: Story; act: Actions['act
     </button>
   )
 }
-export function StoryCard({
-  story,
-  actions,
-  variant = 'full',
-  hint,
-}: {
+type StoryCardProps = {
   story: Story
   actions: Actions
   variant?: 'full' | 'quick' | 'compact'
   hint?: string
-}) {
+}
+
+// A progress tick updates the toolbar, not every visible story. Pass just the
+// preferences and callbacks the row uses to avoid retaining full state snapshots.
+export function StoryCard({ actions, ...props }: StoryCardProps) {
+  return <StoryRow {...props} open={actions.open} act={actions.act} images={actions.state.prefs.images} />
+}
+
+const StoryRow = memo(function StoryRow({
+  story,
+  open,
+  act,
+  images,
+  variant = 'full',
+  hint,
+}: Omit<StoryCardProps, 'actions'> & Pick<Actions, 'open' | 'act'> & { images: boolean }) {
   const origin = story.origins[0]
   const image = story.origins.find(o => o.id === story.imageId)
+  const post = story.origins.find(o => o.sourceId !== origin.sourceId && (o.kind === 'D' || o.kind === 'E'))
+  const postTitle = post?.translation?.title ?? post?.title
   const preview = summary(story)
   return (
     <article className={`story-item ${variant}${story.readAt ? ' was-read' : ''}`}>
-      <button className="story-hit" data-story={story.id} onClick={() => actions.open(story.id)}>
-        {variant === 'full' && actions.state.prefs.images && image && (
+      <button className="story-hit" data-story={story.id} onClick={() => open(story.id)}>
+        {variant === 'full' && images && image && (
           <Cover key={image.id} id={image.id} source={image.sourceName} />
         )}
         <div className="story-body">
@@ -265,6 +279,15 @@ export function StoryCard({
           </div>
           <h3>{story.title}</h3>
           {preview && preview !== story.title && <p>{preview}</p>}
+          {post && (
+            <span className="post-source">
+              <MessageCircle size={13} aria-hidden="true" />
+              <span>
+                {post.sourceName}
+                {postTitle !== story.title && postTitle !== origin.title && `：${postTitle}`}
+              </span>
+            </span>
+          )}
           {(story.digest || story.snippet || origin.translation) && (
             <span className="ai-note">
               {story.digest ? 'AI 解读' : origin.translation ? '中文译文' : 'AI 快讯'}
@@ -281,10 +304,10 @@ export function StoryCard({
         </div>
         {variant === 'compact' && <ChevronRight size={16} />}
       </button>
-      {variant !== 'quick' && <BookmarkButton story={story} act={actions.act} />}
+      {variant !== 'quick' && <BookmarkButton story={story} act={act} />}
     </article>
   )
-}
+})
 export function Empty({ title, detail, children }: { title: string; detail: string; children?: ReactNode }) {
   return (
     <div className="empty">

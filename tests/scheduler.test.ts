@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { Library } from '../src/main/library.ts'
 import { defaults } from '../src/shared/types.ts'
 import { localDay } from '../src/shared/edition.ts'
+import { parseRule } from '../src/shared/interest.ts'
 
 const at = (hour: number, minute = 0, day = 3) => new Date(2027, 0, day, hour, minute).getTime()
 const item = (i: number, time: number, prefix = '') => ({
@@ -25,6 +26,120 @@ test('跨午夜免打扰，早报到点及哨兵时间以本地日期计算', as
   assert.deepEqual(dueSlots(at(8, 1), defaults), ['morning'])
   assert.deepEqual(dueSlots(at(19), { ...defaults, eveningEnabled: true }), ['morning', 'evening'])
   assert.equal(localDay(at(0, 1)), '2027-01-03')
+})
+
+test('没有可编排内容时同一期不每分钟扫描，规则或原文改变后立即补报', async t => {
+  const { Scheduler } = await import('../src/main/scheduler.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  db.updatePrefs({ autoRefresh: false })
+  const topic = db.putTopic({ ...parseRule('海上风电'), enabled: true })
+  db.ingest('ithome', [item(1, at(8))], at(9))
+  const task = new Scheduler(db, {
+    collect: async () => assert.fail('没有启用自动抓取'),
+    notify: () => false,
+  })
+  const calls = t.mock.method(db, 'candidates')
+  for (let minute = 0; minute < 30; minute++) await task.run('timer', at(9, minute))
+  assert.equal(calls.mock.callCount(), 1)
+  assert.deepEqual(db.briefs(), [])
+  db.putTopic({ ...topic, include: ['天文台'] })
+  await task.run('timer', at(9, 31))
+  assert.equal(db.briefs().length, 1)
+  assert.equal(calls.mock.callCount(), 2)
+  await task.run('timer', at(9, 32))
+  assert.equal(db.notices().length, 1)
+  await task.run('timer', at(10, 0, 4))
+  assert.equal(db.briefs().length, 1)
+  db.ingest('ithome', [item(7, at(10, 1, 4))], at(10, 1, 4))
+  await task.run('timer', at(10, 1, 4))
+  assert.equal(db.briefs().length, 2)
+})
+
+test('空简报缓存不能错过几分钟后才到发布时间的文章，也不挡手动整理', async t => {
+  const { Scheduler } = await import('../src/main/scheduler.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  db.updatePrefs({ autoRefresh: false })
+  db.ingest('ithome', [item(1, at(9, 3))], at(9))
+  const task = new Scheduler(db, { collect: async () => assert.fail('不抓取'), notify: () => false })
+  const calls = t.mock.method(db, 'candidates')
+  await task.run('timer', at(9))
+  await task.run('timer', at(9, 1))
+  assert.equal(calls.mock.callCount(), 1)
+  assert.equal(await task.makeBrief('morning', at(9, 2)), undefined)
+  assert.equal(calls.mock.callCount(), 2)
+  await task.run('timer', at(9, 3))
+  assert.equal(db.briefs()[0].entries.length, 1)
+})
+
+test('晚报时刻改变晨报补抓时间窗，空简报应重新评估', async t => {
+  const { Scheduler } = await import('../src/main/scheduler.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  db.updatePrefs({ autoRefresh: false, eveningEnabled: true, morning: '08:00', evening: '18:00' })
+  db.ingest('ithome', [item(1, at(10, 0, 2))], at(14))
+  const task = new Scheduler(db, { notify: () => false, collect: async () => assert.fail('不会自动刷新') })
+  await task.run('timer', at(14))
+  assert.equal(db.briefs().length, 0)
+  await task.run('timer', at(18))
+  assert.deepEqual(
+    db.briefs().map(b => b.slot),
+    ['morning'],
+  )
+})
+
+test('一部分来源已经提交后点停止，依然通知阅读界面取回已保存的内容', async t => {
+  const { Scheduler } = await import('../src/main/scheduler.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  let updates = 0
+  const task = new Scheduler(db, {
+    collect: async (_sources, now) => {
+      const result = db.ingest('ithome', [item(5, now)], now)
+      task.cancel()
+      return { ...result, succeeded: 1, failed: 0 }
+    },
+    notify: () => false,
+    progress: r => {
+      if (r.collected) updates++
+    },
+  })
+  const report = await task.run('manual', at(10))
+  assert.match(report!.message, /停止/)
+  assert.equal(updates, 1)
+  assert.equal(db.stories().length, 1)
+  assert.equal(task.runtime.busy, false)
+})
+
+test('采集进行中切换服务，当前刷新不再将后续初筛、翻译和导语送到新服务', async t => {
+  const { Scheduler } = await import('../src/main/scheduler.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  db.updatePrefs({ ai: { ...defaults.ai, enabled: true }, analyzeLimit: 2, autoTranslate: true })
+  const calls: string[] = []
+  const task = new Scheduler(db, {
+    notify: () => false,
+    collect: async (_sources, now) => {
+      db.updatePrefs({ ai: { ...defaults.ai, enabled: true, baseUrl: 'https://new.example.org/v1' } })
+      return { ...db.ingest('ithome', [item(92, now)], now), succeeded: 1, failed: 0 }
+    },
+    enhance: async () => {
+      calls.push('screen')
+      return ''
+    },
+    translate: async () => {
+      calls.push('translate')
+      return { translated: 0, failed: 0, message: '' }
+    },
+    writeLead: async b => {
+      calls.push('brief')
+      return b
+    },
+  })
+  await task.run('manual', at(10))
+  assert.deepEqual(calls, [])
+  assert.equal(db.briefs()[0].entries.length, 1)
 })
 test('开机、唤醒、手动与联网恢复竞争，只补抓一次；错过简报后只保留当期一份', async t => {
   assert.ok(existsSync('src/main/scheduler.ts'), '缺少合并队列')
@@ -64,6 +179,90 @@ test('开机、唤醒、手动与联网恢复竞争，只补抓一次；错过�
   scheduler.stop()
   await scheduler.run('resume', at(11, 10))
   assert.equal(runs, 2)
+})
+
+test('本期简报和重要提醒不会被 500 条时间更近的无关资讯挤掉', async t => {
+  const { Scheduler } = await import('../src/main/scheduler.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  const now = at(9)
+  db.putTopic({ ...parseRule('海上风电'), enabled: true })
+  db.updatePrefs({ important: true, morning: '08:00' })
+  db.ingest(
+    'ithome',
+    Array.from({ length: 501 }, (_, i) => item(i, now - i * 1000)),
+    now,
+  )
+  const task = new Scheduler(db, {
+    notify: () => false,
+    collect: async () => ({
+      ...db.ingest('ithome', [item(700, at(8), '海上风电：')], now),
+      succeeded: 1,
+      failed: 0,
+    }),
+  })
+  await task.run('manual', now)
+  const id = db.stories({ mode: 'search', q: '海上风电' })[0].id
+  assert.deepEqual(
+    db.briefs().flatMap(b => b.entries.map(e => e.id)),
+    [id],
+  )
+  assert.deepEqual(
+    db
+      .notices()
+      .filter(n => n.storyId)
+      .map(n => n.storyId),
+    [id],
+  )
+})
+
+test('翻译途中断网后又联网，退避结束后只恢复一次，不重复抓取来源', async t => {
+  const { Scheduler } = await import('../src/main/scheduler.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  db.updatePrefs({ autoRefresh: false, ai: { ...defaults.ai, enabled: true }, morning: '23:59' })
+  let now = at(9),
+    calls = 0,
+    grabs = 0
+  let resolveStart!: () => void, resolveRelease!: () => void
+  const start = new Promise<void>(resolve => {
+    resolveStart = resolve
+  })
+  const release = new Promise<void>(resolve => {
+    resolveRelease = resolve
+  })
+  const task = new Scheduler(db, {
+    time: () => now,
+    notify: () => false,
+    collect: async () => {
+      grabs++
+      return { changed: [], newIds: [], added: 0, succeeded: 1, failed: 0 }
+    },
+    translate: async () => {
+      calls++
+      if (calls === 1) {
+        resolveStart()
+        await release
+        db.set('translationRetry', at(9, 15))
+        return { translated: 0, failed: 1, message: '连接中断' }
+      }
+      return { translated: 1, failed: 0, message: '已补译' }
+    },
+  })
+  const running = task.run('translation')
+  await start
+  task.setOnline(false)
+  task.setOnline(true)
+  resolveRelease()
+  await running
+  assert.equal(calls, 1)
+  now = at(9, 14)
+  await task.run('timer')
+  assert.equal(calls, 1)
+  now = at(9, 16)
+  await task.run('timer')
+  await task.run('timer', at(9, 17))
+  assert.deepEqual({ calls, grabs }, { calls: 2, grabs: 0 })
 })
 test('追踪后新版本产生一条进展提醒；免打扰、传闻及重复同步不弹窗', async t => {
   assert.ok(existsSync('src/main/scheduler.ts'), '缺少提醒调度')

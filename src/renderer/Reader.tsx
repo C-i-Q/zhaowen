@@ -30,6 +30,7 @@ import {
 } from './common.tsx'
 import { clock, shortExcerpt } from '../shared/edition.ts'
 import { isForeign } from '../shared/language.ts'
+import { communityOrigins, PostDiscussion } from './Community.tsx'
 
 function Referenced({ claim, origins }: { claim: Claim; origins: Origin[] }) {
   return (
@@ -61,12 +62,14 @@ function Referenced({ claim, origins }: { claim: Claim; origins: Origin[] }) {
 
 export function Reader({
   story: s,
+  topicId,
   actions,
   close,
   replace,
   configure,
 }: {
   story: Story
+  topicId?: string
   actions: Actions
   close: () => void
   replace: (s: Story) => void
@@ -79,8 +82,11 @@ export function Reader({
   const [highlight, setHighlight] = useState<number>()
   const [originals, setOriginals] = useState<string[]>([])
   const [translating, setTranslating] = useState('')
-  const topic = state.topics.find(t => s.topicIds.includes(t.id))?.name
+  const matches = state.topics.filter(t => s.topicIds.includes(t.id))
+  const topic = (matches.find(t => t.id === topicId) ?? matches[0])?.name
   const origin = s.origins[0]
+  const discussions = communityOrigins(s.origins)
+  const hasExcerpt = s.origins.length > 1 || !!origin.excerpt || !discussions.length || !!s.digest
   const image = s.origins.find(o => o.id === s.imageId)
   const d = s.digest
   const translated = (o: Origin) => (o.translation && !originals.includes(o.id) ? o.translation : undefined)
@@ -210,7 +216,10 @@ export function Reader({
               <Referenced claim={(d || s.snippet)!.summary} origins={s.origins} />
             </div>
           ) : (
-            lead && lead !== localTitle && <p className="lead">{lead}</p>
+            !discussions.length &&
+            (d || s.origins.length > 1) &&
+            lead &&
+            lead !== localTitle && <p className="lead">{lead}</p>
           )}
           {translated(origin) && !d && (
             <p className="attribution translation-info">中文译文 · {origin.translation?.model}　已保存到本机</p>
@@ -223,81 +232,91 @@ export function Reader({
             </p>
           )}
           {image && state.prefs.images && <Cover id={image.id} source={image.sourceName} large />}
-          <div className="reading-section">
-            <h2>
-              <Sparkles size={17} />
-              {d ? '读懂这件事' : '来源摘录'}
-            </h2>
-            {d ? (
-              <>
-                {d.context.map((c, i) => (
-                  <Referenced key={i} claim={c} origins={s.origins} />
-                ))}
-                {d.impact.length > 0 && <h3>可能的影响</h3>}
-                {d.impact.map((c, i) => (
-                  <Referenced key={i} claim={c} origins={s.origins} />
-                ))}
-                <p className="attribution">由 {d.model} 根据所列材料整理，推断与翻译请对照原文。</p>
-              </>
-            ) : null}
-            {d && <h2 className="original-excerpts">来源摘录</h2>}
-            {s.origins.map((o, i) => {
-              const display = translated(o) ?? o
-              return (
-                <div key={o.id} className="source-text">
-                  {(s.origins.length > 1 || d) && (
-                    <div className="between">
-                      <h3>{o.sourceName}</h3>
-                      {i > 0 && translateButton(o)}
-                    </div>
-                  )}
-                  {(s.origins.length > 1 || d) && <p className="quoted-title">{display.title}</p>}
-                  {display.excerpt ? (
-                    <p className="excerpt">{display.excerpt}</p>
-                  ) : (
-                    <p>此来源只提供了标题和链接。请点下方原文查看完整内容。</p>
-                  )}
-                  {translated(o) && (d || i > 0) && (
-                    <p className="attribution">中文译文 · {o.translation?.model}　已保存到本机</p>
-                  )}
-                </div>
-              )
-            })}
-            {!d && !translated(origin) && (
-              <p className="attribution">
-                {s.snippet
-                  ? `标题与一句话由 ${s.snippet.model} 整理，以上为来源原文。`
-                  : '本地整理 · 保留来源原文，未使用模型解读。'}
-              </p>
-            )}
-            {state.prefs.ai.enabled && (
-              <>
-                <button
-                  className="secondary analyze"
-                  disabled={
-                    busy ||
-                    !!translating ||
-                    state.runtime.offline ||
-                    !s.origins.some(o => o.excerpt.trim().length >= 12)
-                  }
-                  onClick={() => void analyze()}
-                >
-                  <Sparkles size={15} />
-                  {busy ? '正在核对材料…' : d ? '重新生成中文解读' : '生成中文解读'}
-                </button>
+          {hasExcerpt && (
+            <div className="reading-section">
+              <h2>
+                <Sparkles size={17} />
+                {d ? '读懂这件事' : '来源摘录'}
+              </h2>
+              {d ? (
+                <>
+                  {d.context.map((c, i) => (
+                    <Referenced key={i} claim={c} origins={s.origins} />
+                  ))}
+                  {d.impact.length > 0 && <h3>可能的影响</h3>}
+                  {d.impact.map((c, i) => (
+                    <Referenced key={i} claim={c} origins={s.origins} />
+                  ))}
+                  <p className="attribution">由 {d.model} 根据所列材料整理，推断与翻译请对照原文。</p>
+                </>
+              ) : null}
+              {d && <h2 className="original-excerpts">来源摘录</h2>}
+              {s.origins.map((o, i) => {
+                const display = translated(o) ?? o
+                return (
+                  <div key={o.id} className="source-text">
+                    {(s.origins.length > 1 || d) && (
+                      <div className="between">
+                        <h3>{o.sourceName}</h3>
+                        {i > 0 && translateButton(o)}
+                      </div>
+                    )}
+                    {(s.origins.length > 1 || d) && <p className="quoted-title">{display.title}</p>}
+                    {display.excerpt ? (
+                      <p className="excerpt">{display.excerpt}</p>
+                    ) : (
+                      <p>此来源只提供了标题和链接。请点下方原文查看完整内容。</p>
+                    )}
+                    {translated(o) && (d || i > 0) && (
+                      <p className="attribution">中文译文 · {o.translation?.model}　已保存到本机</p>
+                    )}
+                  </div>
+                )
+              })}
+              {!d && !translated(origin) && (
                 <p className="attribution">
-                  {s.origins.some(o => o.excerpt.trim().length >= 12)
-                    ? `将原文摘录和关注规则交给 ${state.prefs.ai.model}，使用一次模型额度。`
-                    : '现有摘录不足以生成解读，请打开原文。'}
+                  {s.snippet
+                    ? `标题与一句话由 ${s.snippet.model} 整理，以上为来源原文。`
+                    : '本地整理 · 保留来源原文，未使用模型解读。'}
                 </p>
-              </>
-            )}
-            {notice && (
-              <p className="hint" role="status">
-                {notice}
-              </p>
-            )}
-          </div>
+              )}
+              {state.prefs.ai.enabled && (
+                <>
+                  <button
+                    className="secondary analyze"
+                    disabled={
+                      busy ||
+                      !!translating ||
+                      state.runtime.offline ||
+                      !s.origins.some(o => o.excerpt.trim().length >= 12)
+                    }
+                    onClick={() => void analyze()}
+                  >
+                    <Sparkles size={15} />
+                    {busy ? '正在核对材料…' : d ? '重新生成中文解读' : '生成中文解读'}
+                  </button>
+                  <p className="attribution">
+                    {s.origins.some(o => o.excerpt.trim().length >= 12)
+                      ? `将原文摘录和关注规则交给 ${state.prefs.ai.model}，使用一次模型额度。`
+                      : '现有摘录不足以生成解读，请打开原文。'}
+                  </p>
+                </>
+              )}
+              {notice && (
+                <p className="hint" role="status">
+                  {notice}
+                </p>
+              )}
+            </div>
+          )}
+          {discussions.map(o => (
+            <PostDiscussion
+              key={o.id}
+              origin={o}
+              offline={state.runtime.offline}
+              automatic={state.prefs.ai.enabled && state.prefs.autoTranslate}
+            />
+          ))}
           {s.progress.length > 0 && (
             <section className="reading-section">
               <h2>

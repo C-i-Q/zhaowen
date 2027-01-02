@@ -313,3 +313,42 @@ test('取消部分下载时不保留可执行文件、未完成文件或伪成�
   assert.equal(launched, false)
   assert.deepEqual(readdirSync(path), [])
 })
+
+test('部分下载超时后提示手动入口，不重下载、不安装；发布页限定当前可信仓库', async t => {
+  const { Updater } = await updates()
+  const { NetworkError } = await import('../src/main/network.ts')
+  const db = new Library(':memory:')
+  const path = mkdtempSync(join(tmpdir(), 'cw-releases-'))
+  t.after(() => {
+    db.close()
+    rmSync(path, { recursive: true, force: true, maxRetries: 5 })
+  })
+  let downloads = 0
+  const client = new Updater(db, {
+    directory: path,
+    current: '1.0.0',
+    packaged: true,
+    repository: '',
+    changed: () => {},
+    available: () => {},
+    launch: async () => assert.fail('不能安装未完成的文件'),
+    send: async (input, opts) => {
+      if (input === url) return reply(release)
+      downloads++
+      await opts!.onChunk!(file.subarray(0, 4096))
+      throw new NetworkError('timeout')
+    },
+  })
+  client.configure(repo, true)
+  await client.check()
+  await assert.rejects(() => client.install('1.10.0'), /下载超时/)
+  assert.equal(client.state().canInstall, false)
+  assert.equal(client.state().latest, '1.10.0')
+  assert.deepEqual(readdirSync(path), [])
+  assert.equal(downloads, 1)
+  assert.equal(client.releasePage(), 'https://github.com/sample/zhaowen/releases/latest')
+  client.configure('another/reader', false)
+  assert.equal(client.releasePage(), 'https://github.com/another/reader/releases/latest')
+  client.configure('', false)
+  assert.throws(() => client.releasePage(), /仓库/)
+})

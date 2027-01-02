@@ -7,6 +7,28 @@ export type CatalogSource = {
   description: string
 }
 
+function shares(id: string, name: string, domain: string): CatalogSource {
+  return {
+    id,
+    name: `${name} · HN 分享`,
+    kind: 'D',
+    enabled: true,
+    url: `https://hn.algolia.com/api/v1/search_by_date?query=${domain}&restrictSearchableAttributes=url&tags=story&hitsPerPage=50`,
+    description: `Hacker News 分享的 ${name} 链接，标题、日期和讨论来自分享页。${id === 'x' ? '打开时尝试读取 X 公开嵌入文字。' : ''}原站评论请到原帖查看。`,
+  }
+}
+
+function indexed(id: string, name: string, site: string): CatalogSource {
+  return {
+    id,
+    name: `${name} · 公开索引`,
+    kind: 'E',
+    enabled: true,
+    url: `https://www.bing.com/search?q=${encodeURIComponent(`site:${site} 人工智能 科技`)}&format=rss`,
+    description: `通过 Bing 公开索引查找${name}科技内容，仅保留帖子链接和搜索摘录。可能没有结果，评论需到原站查看。`,
+  }
+}
+
 export const catalog: CatalogSource[] = [
   {
     id: 'openai',
@@ -117,15 +139,62 @@ export const catalog: CatalogSource[] = [
     name: 'Hacker News',
     kind: 'D',
     url: 'https://hn.algolia.com/api/v1/search_by_date?tags=front_page&hitsPerPage=30',
-    enabled: false,
-    description: 'Algolia 公开的 Hacker News 首页条目，外链打开原文，本站帖打开讨论。',
+    enabled: true,
+    description: 'Hacker News 首页与公开讨论，保留投稿指向的原文。',
   },
+  shares('x', 'X', 'x.com'),
+  shares('reddit', 'Reddit', 'reddit.com'),
+  shares('youtube', 'YouTube', 'youtube.com'),
+  {
+    id: 'github-issues',
+    name: 'GitHub · Codex 讨论',
+    kind: 'D',
+    enabled: true,
+    url: 'https://api.github.com/repos/openai/codex/issues?state=open&sort=updated&per_page=50',
+    description: 'OpenAI Codex 项目近期更新的公开问题和使用反馈，打开可读部分回复。',
+  },
+  {
+    id: 'bilibili',
+    name: 'B 站 · 热门',
+    kind: 'E',
+    enabled: true,
+    url: 'https://api.bilibili.com/x/web-interface/popular?ps=20&pn=1',
+    description: '公开视频标题、简介及可见热评，评论数量受平台限制。',
+  },
+  {
+    id: 'v2ex',
+    name: 'V2EX · 热门',
+    kind: 'E',
+    enabled: true,
+    url: 'https://www.v2ex.com/api/topics/hot.json',
+    description: '热门话题及公开回复，访问受网络和站点限制。',
+  },
+  {
+    id: 'emacs-china',
+    name: 'Emacs China',
+    kind: 'E',
+    enabled: true,
+    url: 'https://emacs-china.org/latest.rss',
+    description: '中文开发者论坛的新主题、帖子摘录与公开回复。',
+  },
+  {
+    id: 'opensuse-cn',
+    name: 'openSUSE 中文论坛',
+    kind: 'E',
+    enabled: true,
+    url: 'https://forum.suse.org.cn/latest.rss',
+    description: 'Linux 中文社区的新主题、帖子摘录与公开回复。',
+  },
+  indexed('zhihu', '知乎', 'zhihu.com'),
+  indexed('weibo', '微博', 'weibo.com'),
+  indexed('xiaohongshu', '小红书', 'xiaohongshu.com'),
+  indexed('wechat', '公众号', 'mp.weixin.qq.com'),
   {
     id: 'oschina',
     name: '开源中国 · 开源资讯',
     kind: 'E',
     url: 'https://www.oschina.net/news/rss',
-    enabled: false,
+    enabled: true,
     description: '开源中国社区发布的中文技术资讯 RSS，范围为资讯频道。',
   },
   {
@@ -133,7 +202,7 @@ export const catalog: CatalogSource[] = [
     name: '少数派 · 精选',
     kind: 'E',
     url: 'https://sspai.com/feed',
-    enabled: false,
+    enabled: true,
     description: '少数派公开订阅的精选中文社区文章，范围为订阅所列条目。',
   },
   {

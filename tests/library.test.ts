@@ -77,12 +77,222 @@ test('收藏与原文写入 SQLite，在中文空格目录重启后可以离线�
 })
 
 const now = Date.now()
+
+test('代理设置独立持久化，旧版严格校验的偏好结构不引入新字段', async t => {
+  const { Library } = await import('../src/main/library.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'cw-pref-compat-'))
+  const path = join(dir, 'profile.sqlite')
+  const db = new Library(path)
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  db.updatePrefs({ publicProxy: 'system' })
+  db.updatePrefs({ images: false })
+  db.close()
+  const reopened = new Library(path)
+  const raw = reopened.get<Record<string, unknown>>('prefs')!
+  const actual = reopened.prefs()
+  reopened.close()
+  assert.equal(actual.publicProxy, 'system')
+  assert.equal(actual.images, false)
+  assert.equal(Object.hasOwn(raw, 'publicProxy'), false)
+})
+
 const make = (id: string, title: string, publishedAt = now) => ({
   externalId: id,
   url: `https://example.org/${id}`,
   title,
   excerpt: '本条仅用于自动化测试，摘录保留在单独的内存数据库。',
   publishedAt,
+})
+
+test('只搜索可读的正文和出处，不会因模型字段名、编号、隐藏的规则摘要误命中', async t => {
+  const { Library } = await import('../src/main/library.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  const [id] = db.ingest('ithome', [make('astro', '南天星图')]).newIds
+  const ref = db.story(id)!.origins[0].id
+  assert.ok(
+    db.saveScreen(id, {
+      category: '天文',
+      importance: 72,
+      relevance: 81,
+      snippet: { title: '夜空指南', summary: { text: '星座从地平线升起。', refs: [ref] }, model: 'test-model' },
+    }),
+  )
+  const search = (q: string) => db.stories({ mode: 'search', q }).map(s => s.id)
+  assert.deepEqual(search('天文 星座'), [id])
+  assert.deepEqual(search('importance'), [])
+  assert.deepEqual(search(ref), [])
+  assert.deepEqual(search('offTopic'), [])
+  const first = db.origin(ref)!
+  db.saveTranslation(first, {
+    ref,
+    title: '观星译文',
+    excerpt: '天球坐标测量。',
+    model: 'test',
+    generatedAt: now,
+  })
+  assert.deepEqual(search('天球坐标'), [id])
+  assert.deepEqual(search('星座'), [], '译文已替代并隐藏的快讯不再被搜索命中')
+  assert.deepEqual(search('夜空指南'), [])
+  assert.ok(
+    db.saveDigest(id, 1, {
+      category: '天体观测',
+      title: '望远镜',
+      summary: { text: '来自南方的观察。', refs: [ref] },
+      context: [{ text: '星云的背景资料', refs: [ref] }],
+      impact: [{ text: '深空调查前景', refs: [ref] }],
+      model: 'test',
+      reason: '观察条件良好',
+      relevance: 75,
+      importance: 82,
+      uncertain: false,
+      generatedAt: now,
+    }),
+  )
+  assert.deepEqual(search('星云 深空 观察条件'), [id])
+  assert.deepEqual(search('generatedAt'), [])
+  assert.deepEqual(search('星座'), [])
+})
+
+test('仅原稿语种改变也应告知列表重评，不丢译文或额外增加内容修订号', async t => {
+  const { Library } = await import('../src/main/library.ts')
+  const { parseRule } = await import('../src/shared/interest.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  const topic = db.putTopic({ ...parseRule('望远镜'), languages: ['zh'], enabled: true })
+  const a = { ...make('lang', '望远镜 Telescope'), language: 'zh' }
+  const id = db.ingest('ithome', [a]).newIds[0]
+  const origin = db.story(id)!.origins[0]
+  db.saveTranslation(origin, {
+    ref: origin.id,
+    title: '望远镜',
+    excerpt: '天文学消息',
+    model: 'test',
+    generatedAt: now,
+  })
+  assert.equal(db.stories({ topicId: topic.id }).length, 1)
+  const result = db.ingest('ithome', [{ ...a, language: 'en' }])
+  assert.ok(result.changed.includes(id) || ('metadataChanged' in result && result.metadataChanged))
+  assert.equal(db.story(id)?.revision, 1)
+  assert.equal(db.story(id)?.origins[0].translation?.title, '望远镜')
+  assert.equal(db.stories({ topicId: topic.id }).length, 0)
+})
+
+test('查询冷门主题按事件取完整列表，读取后仍按新译文、修订、模型意见和规则及时重评', async t => {
+  const { Library } = await import('../src/main/library.ts')
+  const { parseRule } = await import('../src/shared/interest.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  const topic = db.putTopic({ ...parseRule('海上风电'), enabled: true })
+  const materials = [
+    make('a', '海上风电 1', now),
+    make('b', '海上风电 2', now - 100),
+    make('c', 'Turbine 3', now - 200),
+  ]
+  db.ingest('ithome', materials, now)
+  const read = (limit = -1, offset = 0) => db.stories({ topicId: topic.id, limit, offset }, now)
+  const ids = () => read().map(s => s.origins[0].externalId)
+  assert.deepEqual(ids(), ['a', 'b'])
+  assert.equal(read(0).length, 0)
+  assert.equal(read(1, 1)[0].title, '海上风电 2')
+  const original = db.stories({ mode: 'search', q: 'Turbine' })[0].origins[0]
+  db.saveTranslation(original, {
+    ref: original.id,
+    title: '海 上 风 电 3',
+    excerpt: '发电机组',
+    model: 'test',
+    generatedAt: now,
+  })
+  assert.deepEqual(ids(), ['a', 'b', 'c'])
+  const a = read()[0]
+  db.saveScreen(a.id, { category: '行业', importance: 60, relevance: 60, offTopic: [topic.id] }, a.revision, [
+    topic,
+  ])
+  assert.deepEqual(ids(), ['b', 'c'])
+  db.ingest('ithome', [{ ...materials[1], title: '月面探索 2' }], now + 5)
+  assert.deepEqual(ids(), ['c'])
+  db.putTopic({ ...topic, include: ['月面探索'] })
+  assert.deepEqual(ids(), ['b'])
+  db.putTopic({ ...topic, enabled: false })
+  assert.deepEqual(ids(), [])
+})
+
+for (const firstNew of [false, true])
+  test(`原稿在同批次更正标题后按新标题归并，保留收藏（更正前${firstNew ? '有' : '无'}新稿）`, async t => {
+    const { Library } = await import('../src/main/library.ts')
+    const db = new Library(':memory:')
+    t.after(() => db.close())
+    const initial = make('early', '早报第 41 期临时标题', now - 3000)
+    const id = db.ingest('ithome', [initial], now).newIds[0]
+    db.act(id, 'save', true)
+    const headline = '海上风电观测站完成第一轮机组调试'
+    const earlier = firstNew ? [make('another', '另一条不同的资讯', now - 5000)] : []
+    const changed = db.ingest(
+      'ithome',
+      [...earlier, { ...initial, title: headline }, make('follow-up', headline, now - 1000)],
+      now,
+    )
+    assert.equal(changed.added, earlier.length)
+    assert.equal(db.stories({ mode: 'saved' })[0].origins.length, 2)
+    assert.equal(db.story(id)?.title, headline)
+  })
+
+test('主题分页缓存只保存归属：时间和学习权重仍在每次打开时计算，回滚不留错误条目', async t => {
+  const { Library } = await import('../src/main/library.ts')
+  const { parseRule } = await import('../src/shared/interest.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  const topic = db.putTopic({ ...parseRule('海上风电'), enabled: true })
+  const item = make('wind', '海上风电观察')
+  db.ingest('ithome', [item], now)
+  const read = (time = now) => db.stories({ topicId: topic.id, limit: 20 }, time)
+  const first = read()[0]
+  assert.ok(read(now + 35 * 86400_000)[0].score < first.score)
+  db.editSignal('关键词：海上风电', -8)
+  assert.equal(read()[0].score, first.score - 8)
+  assert.throws(
+    () =>
+      db.transaction(() => {
+        db.ingest('ithome', [{ ...item, title: '旅行记录' }], now + 200)
+        assert.equal(read().length, 0)
+        throw new Error('rollback')
+      }),
+    /rollback/,
+  )
+  assert.equal(read()[0].id, first.id)
+})
+
+test('旧 AI 规则重评既有报道，快讯的改写和收藏不会让配件进入主题，全库仍可搜索', async t => {
+  const { Library } = await import('../src/main/library.ts')
+  const { parseRule } = await import('../src/shared/interest.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  const [product] = db.ingest('ithome', [
+    { ...make('ear', '耳机开售'), excerpt: '标配 AI 降噪。' },
+    make('server', '运营商追加采购 AI 服务器'),
+  ]).newIds
+  db.ingest('ars-technica', [make('launch', 'OpenAI launches ChatGPT for education')])
+  const ai = db.putTopic({ ...parseRule('AI领域的东西'), include: ['人工智能', 'AI', '大模型'], enabled: true })
+  db.act(product, 'save', true)
+  db.saveScreen(product, {
+    relevance: 100,
+    importance: 100,
+    category: '科技',
+    snippet: {
+      title: 'AI 语音大模型发布',
+      summary: { text: '耳机增加降噪功能。', refs: [db.story(product)!.origins[0].id] },
+      model: 'test',
+    },
+  })
+  const results = db
+    .stories({ topicId: ai.id })
+    .map(s => s.origins[0].externalId)
+    .sort()
+  assert.deepEqual(results, ['launch', 'server'])
+  assert.deepEqual(db.story(product)?.topicIds, [])
+  assert.ok(db.story(product)!.score < 40)
+  assert.equal(db.stories({ mode: 'search', q: '耳机' })[0].id, product)
+  assert.equal(db.stories({ mode: 'saved' })[0].id, product)
 })
 
 test('合并多篇原文，重复抓取不改变版本，追踪保留新增进展', async t => {
@@ -311,5 +521,56 @@ test('分主题翻页经过排除与隐藏筛选，不让前一页被隐藏的�
   assert.equal(
     db.stories({ mode: 'search', q: '0 号领域短讯' }).some(s => s.id === first[0].id),
     true,
+  )
+})
+
+test('只看未读先于分页和主题匹配：整页已读、合并出处、隐藏和清空历史', async t => {
+  const { Library } = await import('../src/main/library.ts')
+  const { parseRule } = await import('../src/shared/interest.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  db.updatePrefs({ learning: false })
+  db.ingest(
+    'ithome',
+    Array.from({ length: 84 }, (_, i) => make(String(i), `海上风电 ${i} 期`, now - i * 1000)),
+    now,
+  )
+  const list = db.stories()
+  for (const s of list.slice(0, 80)) db.act(s.id, 'read', true, now)
+  db.act(list[80].id, 'dismiss', true, now)
+  db.act(list[81].id, 'save', true, now)
+  db.ingest('hacker-news', [{ ...make('1', '海上风电测试实录'), language: 'zh' }], now)
+  assert.equal(db.story(list[1].id)?.origins.length, 2)
+  const ids = (topicId?: string, offset = 0) =>
+    db.stories({ topicId, unreadOnly: true, limit: 2, offset }).map(s => s.id)
+  assert.deepEqual(ids(), [list[81].id, list[82].id])
+  const topic = db.putTopic({ ...parseRule('海上风电'), enabled: true })
+  assert.deepEqual(ids(topic.id), [list[81].id, list[82].id])
+  assert.deepEqual(ids(topic.id, 2), [list[83].id])
+  db.act(list[81].id, 'read', true)
+  assert.deepEqual(ids(topic.id), [list[82].id, list[83].id])
+  assert.equal(db.stories({ mode: 'search', q: '海上风电' }).length, 84)
+  db.clearHistory()
+  assert.deepEqual(ids(topic.id), [list[0].id, list[1].id])
+  assert.equal(db.stories({ mode: 'saved' })[0].id, list[81].id)
+})
+
+test('翻页以已显示的尾项为边界，时间并列、新增、已读和隐藏均不跳过下一条', async t => {
+  const { Library } = await import('../src/main/library.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  db.ingest(
+    'ithome',
+    Array.from({ length: 6 }, (_, i) => make(String(i), `平行观测 ${i} 号`, now)),
+  )
+  const top = db.stories({ limit: 3, unreadOnly: true })
+  const after = { id: top[2].id, sort: top[2].time }
+  db.act(top[2].id, 'read', true, now + 1)
+  db.act(top[0].id, 'dismiss', true, now + 2)
+  db.ingest('ithome', [make('added', '临时补充的资料', now + 1000)], now + 1000)
+  const next = { mode: 'home' as const, limit: 3, unreadOnly: true, after }
+  assert.deepEqual(
+    db.stories(next).map(s => s.origins[0].externalId),
+    ['2', '1', '0'],
   )
 })

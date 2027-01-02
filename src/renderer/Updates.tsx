@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowUpCircle, Download, RefreshCw, ShieldCheck } from 'lucide-react'
+import { ArrowUpCircle, Download, ExternalLink, RefreshCw, ShieldCheck } from 'lucide-react'
 import type { UpdateState } from '../shared/release.ts'
 import { api, dateText, messageOf } from './common.tsx'
 import { clock } from '../shared/edition.ts'
@@ -127,6 +127,22 @@ export function Updates() {
           )}
         </div>
       )}
+      {data.repository && (data.latest || data.status === 'error') && (
+        <div className="release-help">
+          <button
+            className="quiet"
+            disabled={busy || changed}
+            title={`在默认浏览器查看 github.com/${data.repository} 的最新正式版`}
+            onClick={() => {
+              setError('')
+              void api.openReleases().catch(e => setError(messageOf(e)))
+            }}
+          >
+            <ExternalLink size={15} /> 打开 GitHub 发布页
+          </button>
+          <p className="hint">手动下载时请用同一版本的 SHA256SUMS.txt 核对文件。</p>
+        </div>
+      )}
       <label className="setting-row">
         <div>
           <b>自动检查新版本</b>
@@ -182,7 +198,7 @@ export function Updates() {
           </div>
         </div>
       )}
-      {error && (
+      {error && error !== data.message && (
         <p role="alert" className="error-line">
           {error}
         </p>

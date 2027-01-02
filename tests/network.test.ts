@@ -48,6 +48,197 @@ async function serve(t: TestContext, handler: http.RequestListener, host = '127.
   return `http://${host === '::1' ? '[::1]' : host}:${address.port}`
 }
 
+async function publicNetwork() {
+  assert.ok(existsSync('src/main/public-network.ts'), '公开来源仍然只能直连')
+  return import('../src/main/public-network.ts')
+}
+
+test('系统代理只接受 Windows 选中的本机 HTTP 代理，遵守 DIRECT 和代理优先级', async () => {
+  const { localProxy } = await publicNetwork()
+  assert.deepEqual(localProxy('PROXY 127.0.0.1:7890; DIRECT'), { host: '127.0.0.1', port: 7890 })
+  assert.deepEqual(localProxy('PROXY [::1]:65532'), { host: '::1', port: 65532 })
+  assert.deepEqual(localProxy('PROXY localhost:3128'), { host: '127.0.0.1', port: 3128 })
+  for (const proxy of [
+    'DIRECT; PROXY 127.0.0.1:7890',
+    'PROXY 192.168.1.2:80',
+    'PROXY user@127.0.0.1:80',
+    'PROXY other.org:443',
+    'PROXY localhost:0',
+    'PROXY localhost:65536',
+    'SOCKS5 127.0.0.1:7890',
+    'PROXY 127.0.0.1:80/path',
+  ]) {
+    assert.equal(localProxy(proxy), undefined)
+  }
+})
+
+test('仅公开 HTTPS 连接超时或离线后重试一次，拒绝访问、取消、密钥和本机模型都不转发', async () => {
+  const { createPublicRequest } = await publicNetwork()
+  const { NetworkError } = await network()
+  const url = 'https://news.example.org/feed'
+  const paths: boolean[] = []
+  let mode: 'fallback' | 'direct' | 'system' = 'fallback'
+  let failure: 'offline' | 'timeout' | 'blocked' | 'invalid' | 'aborted' | 'tooLarge' | undefined
+  const send = createPublicRequest(
+    () => mode,
+    async () => 'PROXY 127.0.0.1:7890',
+    async (url, options) => {
+      paths.push(Boolean(options?.proxy))
+      if (failure) throw new NetworkError(failure)
+      return { url, status: 403, headers: {}, bytes: Buffer.from(''), text: () => '' }
+    },
+  )
+  assert.equal((await send(url)).status, 403)
+  assert.deepEqual(paths.splice(0), [false])
+  for (failure of ['timeout', 'offline', 'blocked', 'invalid', 'aborted', 'tooLarge'] as const) {
+    await assert.rejects(send(url), { code: failure })
+    assert.deepEqual(paths.splice(0), ['timeout', 'offline'].includes(failure) ? [false, true] : [false])
+  }
+  mode = 'direct'
+  failure = 'offline'
+  await assert.rejects(send(url))
+  assert.deepEqual(paths.splice(0), [false])
+  mode = 'system'
+  failure = undefined
+  await send(url)
+  assert.deepEqual(paths.splice(0), [true])
+  await send(url, { headers: { authorization: 'fixture' } })
+  await send(url, { headers: { 'X-Subscription-Token': 'fixture' } })
+  await send(url, { method: 'POST', body: '{}' })
+  await send('http://127.0.0.1:11434/v1', { allowLoopback: true })
+  await send('http://news.example.org/feed')
+  assert.deepEqual(paths, [false, false, false, false, false])
+})
+
+test('回环代理只接收已校验的公网 IP 和端口，隧道不含查询、原文、凭据；DNS 拒绝仍生效', async t => {
+  const { createPublicRequest } = await publicNetwork()
+  const requests: string[] = []
+  const proxy = await startServer(t, (_req, res) => res.writeHead(400).end(), '127.0.0.1', 0)
+  const address = proxy.address()
+  assert.ok(address && typeof address !== 'string')
+  proxy.on('connect', (req, socket) => {
+    requests.push(`${req.method} ${req.url}`)
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n')
+  })
+  mockLookup(t, async hostname => [
+    { address: hostname === 'news.example.org.' ? '8.8.8.8' : '127.0.0.1', family: 4 },
+  ])
+  const lookups: string[] = []
+  const send = createPublicRequest(
+    () => 'system',
+    async origin => {
+      lookups.push(origin)
+      return `PROXY 127.0.0.1:${address.port}`
+    },
+  )
+  await assert.rejects(send('https://news.example.org:8443/rss?q=private-query'), { code: 'offline' })
+  await assert.rejects(send('https://private.example.org/'), { code: 'blocked' })
+  await assert.rejects(send('https://127.0.0.1/'), { code: 'blocked' })
+  assert.deepEqual(requests, ['CONNECT 8.8.8.8:8443'])
+  assert.deepEqual(lookups, ['https://news.example.org:8443'])
+})
+
+test('仅固定社区接口可用本机代理的按域名路由，拒绝内网 DNS，其他请求保持地址固定', async t => {
+  const { createPublicRequest } = await publicNetwork()
+  const connections: string[] = []
+  const proxy = await startServer(t, (_req, res) => res.writeHead(400).end(), '127.0.0.1', 0)
+  const address = proxy.address()
+  assert.ok(address && typeof address !== 'string')
+  proxy.on('connect', (req, socket) => {
+    connections.push(req.url!)
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n')
+  })
+  let blocked = false
+  mockLookup(t, async () => [{ address: blocked ? '127.0.0.1' : '8.8.8.8', family: 4 }])
+  const send = createPublicRequest(
+    () => 'system',
+    async () => `PROXY 127.0.0.1:${address.port}`,
+  )
+  for (const url of [
+    'https://publish.x.com/oembed?url=https%3A%2F%2Fx.com%2Ftest%2Fstatus%2F1',
+    'https://www.v2ex.com/api/topics/hot.json',
+    'https://publish.x.com.evil.org/oembed',
+    'https://publish.x.com/untrusted',
+    'https://publish.x.com:444/oembed',
+  ]) {
+    await assert.rejects(send(url), { code: 'offline' })
+  }
+  blocked = true
+  await assert.rejects(send('https://publish.x.com/oembed'), { code: 'blocked' })
+  assert.deepEqual(connections, [
+    'publish.x.com:443',
+    'www.v2ex.com:443',
+    '8.8.8.8:443',
+    '8.8.8.8:443',
+    '8.8.8.8:444',
+  ])
+})
+
+test('系统代理解析和 CONNECT 等待都可被超时或取消中止', async t => {
+  const { createPublicRequest } = await publicNetwork()
+  const hung = createPublicRequest(
+    () => 'system',
+    () => new Promise(() => {}),
+  )
+  await assert.rejects(hung('https://8.8.8.8/', { timeoutMs: 45 }), { code: 'timeout' })
+  const controller = new AbortController()
+  const proxy = await startServer(t, (_req, res) => res.writeHead(400).end(), '127.0.0.1', 0)
+  const address = proxy.address()
+  assert.ok(address && typeof address !== 'string')
+  proxy.on('connect', (_req, socket) => {
+    socket.on('end', () => socket.destroy())
+    controller.abort()
+  })
+  const send = createPublicRequest(
+    () => 'system',
+    async () => `PROXY 127.0.0.1:${address.port}`,
+  )
+  await assert.rejects(send('https://8.8.8.8/', { signal: controller.signal, timeoutMs: 2000 }), {
+    code: 'aborted',
+  })
+})
+
+test('首跳 DIRECT 且跨站重定向后直连失败，只对失败目标走回环代理，不重复请求首跳', async t => {
+  const { createPublicRequest } = await publicNetwork()
+  const https = (await import('node:https')).default
+  const routes: string[] = []
+  const paths: string[] = []
+  const tunnels: string[] = []
+  const proxy = await startServer(t, (_req, res) => res.writeHead(400).end(), '127.0.0.1', 0)
+  const address = proxy.address()
+  assert.ok(address && typeof address !== 'string')
+  proxy.on('connect', (req, socket) => {
+    tunnels.push(`${req.method} ${req.url}`)
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n')
+  })
+  const local = new URL(
+    await serve(t, (req, res) => {
+      paths.push(req.url!)
+      if (req.url === '/start') res.writeHead(302, { Location: 'https://1.1.1.1/feed' }).end()
+      else res.destroy()
+    }),
+  )
+  t.mock.method(https, 'request', ((
+    options: http.RequestOptions,
+    callback: (res: http.IncomingMessage) => void,
+  ) =>
+    http.request(
+      { ...options, protocol: 'http:', hostname: local.hostname, port: local.port },
+      callback,
+    )) as typeof https.request)
+  const send = createPublicRequest(
+    () => 'fallback',
+    async origin => {
+      routes.push(origin)
+      return origin === 'https://1.1.1.1' ? `PROXY 127.0.0.1:${address.port}` : 'DIRECT'
+    },
+  )
+  await assert.rejects(send('https://8.8.8.8/start', { maxRedirects: 1 }), { code: 'offline' })
+  assert.deepEqual(routes, ['https://1.1.1.1'])
+  assert.deepEqual(paths, ['/start', '/feed'])
+  assert.deepEqual(tunnels, ['CONNECT 1.1.1.1:443'])
+})
+
 test('流式更新下载按顺序写入，禁止重复将整个响应收集到内存，越界时终止', async t => {
   const { request } = await network()
   const bytes = Buffer.alloc(256 * 1024, 61)

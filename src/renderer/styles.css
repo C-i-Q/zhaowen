@@ -596,8 +596,20 @@ main {
 }
 .topbar h1 {
   font-size: 22px;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   letter-spacing: 0.01em;
+}
+.top-actions .unread-filter {
+  color: #506864;
+  font-size: 12px;
+  gap: 5px;
+  min-height: 30px;
+}
+.top-actions .unread-filter[aria-pressed='true'] {
+  color: var(--green);
+  background: var(--mint);
 }
 .top-actions {
   gap: 7px;
@@ -875,6 +887,30 @@ main {
 }
 .byline > span:not(.source-label) {
   flex: none;
+}
+.post-kind,
+.post-source {
+  color: var(--green);
+  font-size: 12px;
+}
+.post-kind {
+  border-left: 1px solid var(--line);
+  padding-left: 7px;
+  line-height: 1.1;
+}
+.post-source {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 7px;
+}
+.post-source svg {
+  flex: none;
+}
+.post-source span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .meta-row {
   gap: 10px;
@@ -1438,6 +1474,68 @@ main {
   margin: 0 0 14px;
   color: #314643;
 }
+.discussion-heading h2 {
+  margin: 0;
+}
+.discussion-translation {
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.discussion .quiet {
+  font-size: 13px;
+  color: var(--green);
+}
+.discussion .attribution {
+  margin: 5px 0 10px;
+  font-size: 13px;
+}
+.discussion-heading,
+.embedded-post .between {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.embedded-post {
+  margin-bottom: 25px;
+  border-left: 3px solid var(--green);
+  padding: 12px 18px 1px;
+  background: var(--mist);
+}
+.embedded-post b {
+  font-size: 0.9em;
+}
+.embedded-post .between {
+  margin-bottom: 6px;
+}
+.community-replies {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+}
+.community-replies li {
+  border-top: 1px solid var(--line);
+  padding: 13px 0 0;
+}
+.community-replies li > div {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+.community-replies b {
+  color: var(--green);
+  font-size: 0.9em;
+}
+.community-replies time {
+  color: var(--muted);
+  font-size: 12px;
+  flex: none;
+}
+.community-replies p {
+  white-space: pre-line;
+  font-size: 0.96em;
+  line-height: 1.75;
+}
 .excerpt {
   white-space: pre-line;
 }
@@ -1775,6 +1873,16 @@ main {
 .release-note .primary {
   justify-self: start;
 }
+.release-help {
+  display: flex;
+  align-items: center;
+  gap: 2px 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.release-help .quiet {
+  margin-left: -9px;
+}
 .update-block .error-line {
   color: #954517;
   margin: 8px 0;
@@ -1823,8 +1931,13 @@ main {
   .story-hit {
     gap: 15px;
   }
-  .full .meta-row .story-date {
-    display: none;
+  .full .meta-row {
+    flex-wrap: wrap;
+    row-gap: 3px;
+  }
+  .full .meta-row .byline {
+    max-width: 100%;
+    flex-wrap: wrap;
   }
 }
 @media (max-width: 1050px) {
@@ -1864,6 +1977,15 @@ main {
   }
 }
 @media (max-width: 930px) {
+  .top-actions {
+    gap: 3px;
+  }
+  .top-actions .updated {
+    max-width: 128px;
+  }
+  .top-actions .ai-action {
+    margin-right: 0;
+  }
   .quick-overflow {
     grid-template-columns: minmax(0, 1fr);
   }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Atom,
   Bell,
@@ -11,6 +11,7 @@ import {
   CodeXml,
   Globe2,
   History,
+  ListFilter,
   PanelLeft,
   PanelsTopLeft,
   Plus,
@@ -24,9 +25,8 @@ import {
   Sunrise,
   Sunset,
   Undo2,
-  X,
 } from 'lucide-react'
-import type { Brief, FocusTarget, Mode, Notice, Query, Runtime, State, Story } from '../shared/types.ts'
+import type { Action, Brief, FocusTarget, Mode, Notice, Query, Runtime, State, Story } from '../shared/types.ts'
 import { clock, localDay } from '../shared/edition.ts'
 import type { Panel } from './panel-types.ts'
 import { api, Close, dateText, Empty, messageOf, Modal, shortDate, StoryCard, type Actions } from './common.tsx'
@@ -35,9 +35,10 @@ import { Reader, BriefReader } from './Reader.tsx'
 import { Preferences } from './Preferences.tsx'
 import { Curate } from './Curate.tsx'
 import { VersionButton } from './Updates.tsx'
+import { SearchView, type SearchControls } from './SearchView.tsx'
 
 type Page = Mode | 'briefs'
-type Route = { page: Page; topicId?: string }
+type Route = { page: Page; topicId?: string; unreadOnly?: boolean }
 type Layer =
   | { kind: 'story'; story: Story }
   | { kind: 'brief'; brief: Brief }
@@ -52,11 +53,10 @@ const sections = [
   ['history', '阅读历史', History],
 ] as const
 const topicIcons = [Sparkles, Atom, Camera, CodeXml, Globe2]
-const empties: Record<Exclude<Page, 'home' | 'briefs'>, [string, string]> = {
+const empties: Record<Exclude<Page, 'home' | 'briefs' | 'search'>, [string, string]> = {
   tracked: ['还没有追踪的事件', '打开报道，点“追踪”。有新进展时，会和原事件一起保存在这里。'],
   saved: ['把想回看的报道留在这里', '在列表或文章顶部点击书签，离线也能读。'],
   history: ['还没有阅读记录', '读过的报道会按最近打开的时间排列。'],
-  search: ['没有匹配的报道', '试着缩短关键词，或搜索原文标题、来源和摘要。'],
   dismissed: ['没有已隐藏的报道', '标记为“不感兴趣”的报道可在这里恢复。'],
 }
 
@@ -265,33 +265,51 @@ function Archive({
   )
 }
 
+function visibleStories(stories: Story[], route: Route) {
+  switch (route.page) {
+    case 'home':
+      return stories.filter(s => !s.dismissedAt && !s.excluded && (!route.unreadOnly || !s.readAt))
+    case 'saved':
+      return stories.filter(s => s.savedAt).sort((a, b) => b.savedAt! - a.savedAt!)
+    case 'tracked':
+      return stories.filter(s => s.trackedAt).sort((a, b) => b.updatedAt - a.updatedAt)
+    case 'dismissed':
+      return stories.filter(s => s.dismissedAt).sort((a, b) => b.dismissedAt! - a.dismissedAt!)
+    case 'history':
+      return stories.filter(s => s.readAt).sort((a, b) => b.readAt! - a.readAt!)
+    default:
+      return stories
+  }
+}
+
 export function App() {
   const [state, setState] = useState<State>()
   const [route, setRoute] = useState<Route>({ page: 'home' })
   const [stories, setStories] = useState<Story[]>([])
+  const visible = useMemo(() => visibleStories(stories, route), [stories, route])
   const [loading, setLoading] = useState(true)
   const [canLoad, setCanLoad] = useState(false)
   const [layers, setLayers] = useState<Layer[]>([])
-  const [search, setSearch] = useState('')
+  const [searching, setSearching] = useState(false)
   const [toast, setToast] = useState('')
   const [error, setError] = useState('')
-  const [pending, setPending] = useState(false)
+  const [pending, setPending] = useState('')
   const [confirmHistory, setConfirmHistory] = useState(false)
   const [making, setMaking] = useState(false)
-  const main = useRef<HTMLElement>(null),
-    input = useRef<HTMLInputElement>(null)
-  const offset = useRef(0),
+  const main = useRef<HTMLElement>(null)
+  const cursor = useRef<Query['after']>(undefined),
     querySerial = useRef(0),
     serial = useRef(0)
   const routeRef = useRef(route)
   routeRef.current = route
-  const searchRef = useRef(search)
-  searchRef.current = search
+  const searchRef = useRef<SearchControls>(null)
   const itemsRef = useRef(stories)
-  itemsRef.current = stories
+  itemsRef.current = visible
   const layersRef = useRef(layers)
   layersRef.current = layers
-  const back = useRef<Route>({ page: 'home' })
+  const back = useRef<{ scroll: number; focus: HTMLElement | null } | undefined>(undefined)
+  const [searchRefreshed, setSearchRefreshed] = useState(false)
+  const resume = useRef<{ index: number; top: number; route: Route } | undefined>(undefined)
   const timer = useRef<number | undefined>(undefined)
   const message = useCallback((text: string) => {
     clearTimeout(timer.current)
@@ -323,17 +341,30 @@ export function App() {
       const q: Query = {
         mode: r.page,
         topicId: r.topicId,
-        q: r.page === 'search' ? searchRef.current.trim() : undefined,
+        unreadOnly: r.unreadOnly,
         limit,
-        offset: append ? offset.current : 0,
+        after: append ? cursor.current : undefined,
       }
       const list = await perform(api.list(q))
       if (current !== querySerial.current) return
       if (list) {
         setStories(prev => (append ? [...new Map([...prev, ...list].map(s => [s.id, s])).values()] : list))
-        offset.current = (q.offset ?? 0) + list.length
+        const last = list.at(-1)
+        if (last) {
+          const sort =
+            r.page === 'history'
+              ? last.readAt
+              : r.page === 'saved'
+                ? last.savedAt
+                : r.page === 'dismissed'
+                  ? last.dismissedAt
+                  : r.page === 'tracked'
+                    ? last.updatedAt
+                    : last.time
+          cursor.current = { id: last.id, sort: sort ?? last.time }
+        } else cursor.current = undefined
         setCanLoad(list.length === limit)
-        setPending(false)
+        if (!append) setPending('')
       }
       setLoading(false)
     },
@@ -354,14 +385,26 @@ export function App() {
     },
     [load],
   )
-  const go = useCallback((page: Page, topicId?: string) => {
-    if (page === 'search' && routeRef.current.page !== 'search') back.current = routeRef.current
-    setSearch('')
+  const go = useCallback((page: Page, topicId?: string, unreadOnly = false) => {
+    if (page === 'search') {
+      if (searchRef.current) return searchRef.current.select()
+      back.current = {
+        scroll: main.current?.scrollTop ?? 0,
+        focus: document.activeElement as HTMLElement | null,
+      }
+      main.current?.scrollTo({ top: 0 })
+      setSearchRefreshed(false)
+      setSearching(true)
+      return
+    }
+    back.current = undefined
+    setSearching(false)
     setConfirmHistory(false)
     setStories([])
+    setCanLoad(false)
     setLoading(true)
-    setRoute({ page, topicId })
-    setPending(false)
+    setRoute({ page, topicId, unreadOnly })
+    setPending('')
     main.current?.scrollTo({ top: 0 })
   }, [])
   const push = useCallback((layer: Layer) => setLayers(l => [...l, layer]), [])
@@ -372,15 +415,31 @@ export function App() {
       { kind: 'settings', panel, topicId },
     ])
   }, [])
-  const replace = useCallback((story: Story) => {
+  const replace = useCallback((story: Story, action?: Action) => {
     // Keep the rendered edition stable: new learned scores are applied on the next explicit load.
-    setStories(list =>
-      list.map(s =>
+    searchRef.current?.replace(story)
+    const page = routeRef.current.page
+    setStories(list => {
+      if (!list.some(s => s.id === story.id)) {
+        if (
+          (action === 'read' && page === 'history') ||
+          (action === 'save' && page === 'saved' && story.savedAt) ||
+          (action === 'track' && page === 'tracked' && story.trackedAt) ||
+          (action === 'dismiss' && page === 'dismissed' && story.dismissedAt)
+        )
+          return [story, ...list]
+        return list
+      }
+      return list.map(s =>
         s.id === story.id
           ? {
               ...s,
               savedAt: story.savedAt,
               readAt: story.readAt,
+              // Tracking affects the front-page ranking. Keep this edition in place
+              // until its next load so the reader can return to the same headline.
+              trackedAt: page === 'home' && !routeRef.current.topicId ? s.trackedAt : story.trackedAt,
+              dismissedAt: story.dismissedAt,
               origins: story.origins,
               digest: story.digest,
               snippet: story.snippet,
@@ -388,8 +447,8 @@ export function App() {
               excerpt: story.excerpt,
             }
           : s,
-      ),
-    )
+      )
+    })
     setLayers(prev =>
       prev.map(l => (l.kind === 'story' && l.story.id === story.id ? { kind: 'story', story } : l)),
     )
@@ -398,18 +457,26 @@ export function App() {
     async (id, action, active) => {
       const updated = await perform(api.act({ id, action, active }))
       if (!updated) return
-      replace(updated)
+      replace(updated, action)
       if (action !== 'read') void refresh()
-      if (!active && action === 'save' && routeRef.current.page === 'saved' && !layersRef.current.length)
-        void load()
     },
-    [perform, replace, refresh, load],
+    [perform, replace, refresh],
   )
   const open = useCallback(
     async (id: string) => {
+      const current = routeRef.current
+      if (current.unreadOnly && !searchRef.current && !layersRef.current.length && main.current) {
+        const cards = [...main.current.querySelectorAll<HTMLElement>('[data-story]')]
+        const index = cards.findIndex(el => el.dataset.story === id)
+        if (index >= 0)
+          resume.current = { index, top: cards[index].getBoundingClientRect().top, route: current }
+      }
       const story = await perform(api.act({ id, action: 'read', active: true }))
-      if (!story) return
-      replace(story)
+      if (!story) {
+        resume.current = undefined
+        return
+      }
+      replace(story, 'read')
       push({ kind: 'story', story })
     },
     [perform, push, replace],
@@ -433,53 +500,65 @@ export function App() {
       return
     }
     void refresh()
-    let busy = false
-    const updateOpenStory = () => {
-      const visible = layersRef.current.findLast(l => l.kind === 'story')
-      if (visible?.kind !== 'story') return
-      const id = visible.story.id
-      void api
-        .story(id)
-        .then(item => {
-          const top = layersRef.current.findLast(l => l.kind === 'story')
-          if (
-            item &&
-            top?.kind === 'story' &&
-            top.story.id === id &&
-            item.origins.some(o => o.translation && !top.story.origins.find(x => x.id === o.id)?.translation)
-          )
-            replace(item)
-        })
-        .catch(() => {})
+    let busy = false,
+      collected = false,
+      translated = false
+    const updateOpenStory = (saved: string[]) => {
+      const ids = new Set(
+        layersRef.current.flatMap(l =>
+          l.kind === 'story' && l.story.origins.some(o => saved.includes(o.id)) ? [l.story.id] : [],
+        ),
+      )
+      for (const id of ids)
+        void api
+          .story(id)
+          .then(item => {
+            const top = layersRef.current.find(l => l.kind === 'story' && l.story.id === id)
+            if (
+              item &&
+              top?.kind === 'story' &&
+              top.story.id === id &&
+              item.origins.some(o => o.translation && !top.story.origins.find(x => x.id === o.id)?.translation)
+            )
+              replace(item)
+          })
+          .catch(() => {})
     }
     const progress = api.onProgress((runtime: Runtime) => {
       setState(s => (s ? { ...s, runtime } : s))
       const empty = itemsRef.current.length === 0
       const viewingModels = layersRef.current.every(l => l.kind === 'settings' && l.panel === 'models')
-      const waiting = !viewingModels || (main.current?.scrollTop ?? 0) > 5
-      // Show local results as soon as a source commits. Preserve the current edition while the reader scrolls.
+      const r = routeRef.current
+      const paged = itemsRef.current.length > (r.page === 'home' && !r.topicId ? 300 : 80)
+      const waiting =
+        paged || Boolean(searchRef.current) || !viewingModels || (main.current?.scrollTop ?? 0) > 5
+      if (runtime.translatedIds) {
+        translated = true
+        updateOpenStory(runtime.translatedIds)
+      }
+      if (runtime.collected) collected = true
+      // While fetching, surface the first local results or the completed source
+      // batch. Translation progress need not retrieve all 300 stories again.
       if (
         runtime.busy &&
-        runtime.done > 0 &&
         !waiting &&
-        (empty ||
-          runtime.label === '整理内容' ||
-          runtime.label === '正在翻译外文' ||
-          runtime.label === '中文译文已保存')
+        (runtime.collected || (empty && runtime.done > 0 && !translated && !collected))
       )
         void load()
-      if (runtime.busy && runtime.label === '正在翻译外文') updateOpenStory()
       if (!runtime.busy) {
-        if (busy) updateOpenStory()
-        if (
-          busy &&
-          runtime.report &&
-          (runtime.report.added > 0 || runtime.report.succeeded > 0) &&
-          waiting &&
-          !empty
-        )
-          setPending(true)
-        void refresh(empty || (busy && !waiting))
+        if (busy && waiting && (!empty || searchRef.current) && (collected || translated)) {
+          setSearchRefreshed(false)
+          setPending(
+            collected
+              ? runtime.report?.added
+                ? `有 ${runtime.report.added} 件新事`
+                : '来源已刷新'
+              : '译文已更新',
+          )
+        }
+        void refresh((empty && !searchRef.current) || (busy && !waiting && (collected || translated)))
+        collected = false
+        translated = false
       }
       busy = runtime.busy
     })
@@ -497,23 +576,49 @@ export function App() {
   }, [refresh, perform, target, load, replace])
   useLayoutEffect(() => {
     if (!api) return
-    if (route.page === 'search') input.current?.focus()
-    const timer = window.setTimeout(() => void load(), route.page === 'search' && search ? 160 : 0)
+    const timer = window.setTimeout(() => void load(), 0)
     return () => {
       window.clearTimeout(timer)
       querySerial.current++
     }
-  }, [route, search, load])
+  }, [route, load])
+  useLayoutEffect(() => {
+    if (searching || !back.current) return
+    const { scroll, focus } = back.current
+    back.current = undefined
+    main.current?.scrollTo({ top: scroll })
+    if (focus?.isConnected) focus.focus({ preventScroll: true })
+    else main.current?.querySelector<HTMLElement>('[data-story],button')?.focus({ preventScroll: true })
+  }, [searching])
+  useLayoutEffect(() => {
+    if (layers.length || !resume.current || !main.current) return
+    const { index, top, route: previous } = resume.current
+    resume.current = undefined
+    if (route !== previous || searching) return
+    // The article just read has left the unread list. Put its successor where it
+    // was so that keyboard reading can continue without returning to the toolbar.
+    const cards = main.current.querySelectorAll<HTMLElement>('[data-story]')
+    const next = cards[Math.min(index, cards.length - 1)]
+    if (next) {
+      next.focus({ preventScroll: true })
+      main.current.scrollBy({ top: next.getBoundingClientRect().top - top })
+    } else main.current.querySelector<HTMLElement>('.load-more,.empty button,.unread-filter')?.focus()
+  }, [layers.length, route, searching])
+  useEffect(() => {
+    if (route.unreadOnly && !loading && !searching && !layers.length && !visible.length && canLoad)
+      void load(true)
+  }, [route, loading, searching, layers.length, visible.length, canLoad, load])
   useEffect(() => {
     function key(e: KeyboardEvent) {
       if (layersRef.current.length) return
       if (e.ctrlKey && e.key.toLowerCase() === 'k') {
         e.preventDefault()
-        if (routeRef.current.page === 'search') input.current?.select()
-        else go('search')
+        go('search')
       }
-      if (e.key === 'Escape' && routeRef.current.page === 'search' && !e.isComposing)
-        go(back.current.page, back.current.topicId)
+      if (e.key === 'Escape' && searchRef.current && !e.isComposing && !e.repeat) {
+        e.preventDefault()
+        setSearching(false)
+      }
     }
     window.addEventListener('keydown', key)
     return () => window.removeEventListener('keydown', key)
@@ -539,12 +644,19 @@ export function App() {
       </section>
     )
 
-  const actions: Actions = { state, open: id => void open(id), act }
+  const actions: Actions = { state, open, act }
   const runtime = state.runtime
   const topic = state.topics.find(t => t.id === route.topicId)
   const page = route.page
-  const label =
-    topic?.name || sections.find(([id]) => id === page)?.[1] || (page === 'dismissed' ? '不感兴趣' : '搜索资讯')
+  const unreadEmpty =
+    route.unreadOnly && !loading && !canLoad && !visible.length ? (
+      <Empty title="暂无未读资讯" detail="可以回看已读的内容，或稍后刷新。">
+        <button className="secondary" onClick={() => go('home', route.topicId)}>
+          查看全部
+        </button>
+      </Empty>
+    ) : null
+  const label = searching ? '搜索资讯' : topic?.name || sections.find(([id]) => id === page)?.[1] || '不感兴趣'
   const unread = state.notices.filter(n => !n.read).length
   const report = runtime.report
   const failed = state.sources.filter(
@@ -580,31 +692,21 @@ export function App() {
   }
   const read = (brief?: Brief) => {
     if (brief) push({ kind: 'brief', brief })
-    else if (!stories.length) void update()
+    else if (!visible.length) void update()
     else void make('morning')
   }
   const finish = () => {
     const top = layers.at(-1)
     close()
-    if (top?.kind === 'story' && layers.length === 1) {
-      const s = top.story
-      if (
-        (page === 'saved' && !s.savedAt) ||
-        (page === 'tracked' && !s.trackedAt) ||
-        (page === 'dismissed' && !s.dismissedAt) ||
-        (page === 'home' && s.dismissedAt)
-      ) {
-        setStories(l => l.filter(x => x.id !== s.id))
-      }
-      if (page === 'home' && s.dismissedAt) message('已从推荐中隐藏，可在阅读偏好里恢复。')
-    }
+    if (top?.kind === 'story' && layers.length === 1 && page === 'home' && !searching && top.story.dismissedAt)
+      message('已从推荐中隐藏，可在阅读偏好里恢复。')
     if (top?.kind === 'settings') void refresh()
   }
   return (
     <div className={'shell' + (state.prefs.collapsed ? ' narrow' : '')}>
       <Sidebar
         state={state}
-        route={route}
+        route={searching ? { page: 'search' } : route}
         go={go}
         settings={settings}
         collapse={() =>
@@ -617,25 +719,38 @@ export function App() {
         <div className="page">
           <header className="topbar">
             <div className="row">
-              <h1>{label}</h1>
-              {topic && (
+              <h1 title={label}>{label}</h1>
+              {!searching && topic && (
                 <button className="icon" title="编辑关注规则" onClick={() => settings('topics', topic.id)}>
                   <SquarePen size={16} />
                 </button>
               )}
             </div>
             <div className="top-actions">
-              {page === 'home' && (state.prefs.split ? state.prefs.fast : state.prefs.ai).enabled && (
+              {!searching && page === 'home' && (
                 <button
-                  className="quiet ai-action"
-                  aria-label="AI 整理"
-                  title="整理本页报道并核对原文"
-                  onClick={() => push({ kind: 'curate' })}
+                  className="quiet unread-filter"
+                  aria-pressed={!!route.unreadOnly}
+                  title={route.unreadOnly ? '显示已读和未读资讯' : '仅显示尚未打开的资讯'}
+                  onClick={() => go('home', route.topicId, !route.unreadOnly)}
                 >
-                  <Sparkles size={15} />
-                  AI 整理
+                  {route.unreadOnly ? <Check size={15} /> : <ListFilter size={15} />}
+                  只看未读
                 </button>
               )}
+              {!searching &&
+                page === 'home' &&
+                (state.prefs.split ? state.prefs.fast : state.prefs.ai).enabled && (
+                  <button
+                    className="quiet ai-action"
+                    aria-label="AI 整理"
+                    title="整理本页报道并核对原文"
+                    onClick={() => push({ kind: 'curate' })}
+                  >
+                    <Sparkles size={15} />
+                    AI 整理
+                  </button>
+                )}
               <button
                 className="updated"
                 onClick={() => settings('sources')}
@@ -682,96 +797,75 @@ export function App() {
               {error}
             </div>
           )}
-          {pending && (
+          {pending && (!searching || !searchRefreshed) && (
             <button
               className="pending"
               onClick={() => {
-                void load()
+                if (searchRef.current) {
+                  setSearchRefreshed(true)
+                  searchRef.current.reload()
+                } else void load()
                 main.current?.scrollTo({ top: 0 })
               }}
             >
-              {report?.added ? `有 ${report.added} 件新事` : '来源已刷新'}，点击载入
+              {pending}，点击载入
             </button>
           )}
-          {page === 'search' && (
-            <div className="search-box">
-              <Search size={19} />
-              <input
-                type="search"
-                maxLength={300}
-                ref={input}
-                value={search}
-                placeholder="搜索标题、摘要或来源"
-                aria-label="搜索本机资讯"
-                onChange={e => setSearch(e.target.value)}
+          {searching && <SearchView ref={searchRef} actions={actions} close={() => setSearching(false)} />}
+          <div hidden={searching}>
+            {page === 'home' && !topic ? (
+              <Home
+                actions={actions}
+                stories={visible}
+                openPanel={settings}
+                read={read}
+                onboardingDone={done}
+                refresh={update}
+                more={() => void load(true)}
+                canLoad={canLoad}
+                empty={unreadEmpty}
+                loading={loading}
               />
-              <button
-                className="icon"
-                title="关闭搜索"
-                onClick={() => go(back.current.page, back.current.topicId)}
-              >
-                <X size={18} />
-              </button>
-            </div>
-          )}
-          {page === 'home' && !topic ? (
-            <Home
-              actions={actions}
-              stories={stories}
-              openPanel={settings}
-              read={read}
-              onboardingDone={done}
-              refresh={update}
-              more={() => void load(true)}
-              canLoad={canLoad}
-            />
-          ) : page === 'briefs' ? (
-            <Archive state={state} read={read} make={make} />
-          ) : (
-            <div className="reading-list">
-              {page === 'history' && stories.length > 0 && (
-                <div className="history-actions">
-                  {confirmHistory ? (
-                    <>
-                      <span>确认清空阅读历史？收藏和追踪会保留。</span>
-                      <button className="secondary" onClick={() => setConfirmHistory(false)}>
-                        取消
+            ) : page === 'briefs' ? (
+              <Archive state={state} read={read} make={make} />
+            ) : (
+              <div className="reading-list">
+                {page === 'history' && stories.length > 0 && (
+                  <div className="history-actions">
+                    {confirmHistory ? (
+                      <>
+                        <span>确认清空阅读历史？收藏和追踪会保留。</span>
+                        <button className="secondary" onClick={() => setConfirmHistory(false)}>
+                          取消
+                        </button>
+                        <button
+                          className="danger"
+                          onClick={async () => {
+                            await perform(api.clearHistory())
+                            setConfirmHistory(false)
+                            void load()
+                          }}
+                        >
+                          确认清空
+                        </button>
+                      </>
+                    ) : (
+                      <button className="quiet" onClick={() => setConfirmHistory(true)}>
+                        清空阅读历史
                       </button>
-                      <button
-                        className="danger"
-                        onClick={async () => {
-                          await perform(api.clearHistory())
-                          setConfirmHistory(false)
-                          void load()
-                        }}
-                      >
-                        确认清空
-                      </button>
-                    </>
-                  ) : (
-                    <button className="quiet" onClick={() => setConfirmHistory(true)}>
-                      清空阅读历史
+                    )}
+                  </div>
+                )}
+                {topic && (
+                  <div className="topic-summary">
+                    <Sparkles size={16} />
+                    <span>{topic.prompt || topic.include.join('、') || topic.name}</span>
+                    <button className="quiet" onClick={() => settings('topics', topic.id)}>
+                      调整规则
                     </button>
-                  )}
-                </div>
-              )}
-              {page === 'search' && (
-                <p className="hint">
-                  {search ? `搜索“${search}”` : '已收录的全部资讯'} · 包括已隐藏或被规则过滤的报道
-                </p>
-              )}
-              {topic && (
-                <div className="topic-summary">
-                  <Sparkles size={16} />
-                  <span>{topic.prompt || topic.include.join('、') || topic.name}</span>
-                  <button className="quiet" onClick={() => settings('topics', topic.id)}>
-                    调整规则
-                  </button>
-                </div>
-              )}
-              {stories
-                .filter(s => !topic || (!s.dismissedAt && !s.excluded))
-                .map(s => (
+                  </div>
+                )}
+                {visible.map(s => (
                   <div key={s.id} className="library-entry">
                     <StoryCard
                       story={s}
@@ -785,13 +879,7 @@ export function App() {
                       }
                     />
                     {page === 'dismissed' && (
-                      <button
-                        className="quiet"
-                        onClick={async () => {
-                          await act(s.id, 'dismiss', false)
-                          void load()
-                        }}
-                      >
+                      <button className="quiet" onClick={() => void act(s.id, 'dismiss', false)}>
                         <Undo2 size={15} />
                         恢复推荐
                       </button>
@@ -804,24 +892,26 @@ export function App() {
                     )}
                   </div>
                 ))}
-              {canLoad && (
-                <button className="secondary load-more" onClick={() => void load(true)}>
-                  加载更多
-                </button>
-              )}
-              {!loading &&
-                !stories.length &&
-                (page === 'home' ? (
-                  <Empty title="尚未找到匹配的报道" detail="可以扩大规则范围，或启用主动搜索来查找公开报道。">
-                    <button className="secondary" onClick={() => settings('sources')}>
-                      管理来源
-                    </button>
-                  </Empty>
-                ) : (
-                  <Empty title={empties[page][0]} detail={empties[page][1]} />
-                ))}
-            </div>
-          )}
+                {canLoad && (
+                  <button className="secondary load-more" onClick={() => void load(true)}>
+                    加载更多
+                  </button>
+                )}
+                {!loading &&
+                  !visible.length &&
+                  (unreadEmpty ??
+                    (page === 'home' ? (
+                      <Empty title="尚未找到匹配的报道或帖子" detail="可以调整关键词、报道语言或来源范围。">
+                        <button className="secondary" onClick={() => settings('sources')}>
+                          管理来源
+                        </button>
+                      </Empty>
+                    ) : (
+                      page !== 'search' && <Empty title={empties[page][0]} detail={empties[page][1]} />
+                    )))}
+              </div>
+            )}
+          </div>
         </div>
       </main>
       {layers.map((l, i) =>
@@ -829,7 +919,7 @@ export function App() {
           <Curate
             key={i}
             state={state}
-            stories={stories}
+            stories={visible}
             close={finish}
             configure={() => {
               close()
@@ -841,7 +931,7 @@ export function App() {
                 void refresh(true)
                 message(text)
               } else {
-                setPending(true)
+                setPending('整理已完成')
                 void refresh()
               }
             }}
@@ -850,6 +940,7 @@ export function App() {
           <Reader
             key={i}
             story={l.story}
+            topicId={searching ? undefined : route.topicId}
             actions={actions}
             close={finish}
             replace={story => {

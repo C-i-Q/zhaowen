@@ -1,6 +1,7 @@
 import { ElementType, parseDocument } from 'htmlparser2'
 import { z } from 'zod'
 import type { SearchConfig } from '../shared/types.ts'
+import { inferLanguage } from '../shared/language.ts'
 import { parseFeed, type FeedItem } from './feeds.ts'
 import {
   canonicalUrl,
@@ -562,7 +563,9 @@ async function runBing(
       publishedAt: undefined,
       filterDate,
       image: item.image,
-      language: item.language,
+      // Bing may set the entire channel to the search UI language, even when
+      // individual hits are in another language. Prefer the text of each hit.
+      language: inferLanguage(item.title + ' ' + item.excerpt) ?? item.language,
       author: item.author,
     })
     if (candidate) candidates.push(candidate)

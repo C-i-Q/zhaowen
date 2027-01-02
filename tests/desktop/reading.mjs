@@ -8,7 +8,7 @@ const root = resolve('test-results')
 mkdirSync(root, { recursive: true })
 const failLog = e => console.error(e.name, e.message.slice(0, 180))
 
-export async function launch(profile, executablePath, scale = 1) {
+export async function launch(profile, executablePath, scale = 1, hardwareAcceleration = false) {
   const env = { ...process.env }
   delete env.ELECTRON_RUN_AS_NODE
   if (executablePath) {
@@ -23,7 +23,7 @@ export async function launch(profile, executablePath, scale = 1) {
     args: [
       `--user-data-dir=${profile}`,
       `--force-device-scale-factor=${scale}`,
-      '--disable-gpu',
+      ...(hardwareAcceleration ? [] : ['--disable-gpu']),
       ...(executablePath ? [] : ['.']),
     ],
   })
@@ -168,6 +168,15 @@ export async function runReading({ executablePath, live = false, label = 'deskto
     const width = await win.evaluate(() => innerWidth)
     assert.ok(frame.width <= 724 && Math.abs(frame.x + frame.width / 2 - width / 2) < 3, '阅读层须为居中单栏')
     await reader.getByText('原文与出处', { exact: true }).waitFor()
+    if (!live) {
+      const excerpt = await reader.locator('.source-text .excerpt').innerText()
+      assert.match(excerpt, /仅用于验证窗口操作及离线保存/)
+      assert.equal(
+        (await reader.locator('.article-content').innerText()).split('隔离测试 · 第').length - 1,
+        1,
+        '同一段来源摘录只展示一次',
+      )
+    }
     await reader.getByRole('button', { name: '收藏', exact: true }).click()
     await reader.getByRole('button', { name: '取消收藏', exact: true }).waitFor()
     await reader.getByRole('button', { name: '追踪', exact: true }).click()
@@ -182,8 +191,10 @@ export async function runReading({ executablePath, live = false, label = 'deskto
     const search = win.getByRole('searchbox')
     await search.waitFor()
     await search.fill(live ? '之家' : '隔离测试')
-    await win.locator('[data-story]').first().waitFor()
+    await win.locator('.reading-list[aria-busy="false"] [data-story]').first().waitFor()
     await win.keyboard.press('Escape')
+    await search.waitFor({ state: 'detached' })
+    assert.equal(await win.evaluate(() => document.activeElement?.getAttribute('data-story')), storyId)
     assert.deepEqual(errors, [])
     assert.equal(
       await win.evaluate(() => performance.getEntriesByType('resource').some(e => /^https?:/i.test(e.name))),

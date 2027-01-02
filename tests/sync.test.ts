@@ -14,6 +14,28 @@ export function response(
 const rss =
   '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>测试订阅</title><item><title>仅供测试的文章</title><link>https://example.org/press</link><description>可供本地测试的来源正文。</description></item></channel></rss>'
 
+test('普通订阅在排队或返回期间停用后不再请求、写入或推进游标', async t => {
+  const { Library } = await import('../src/main/library.ts')
+  const { Collector } = await import('../src/main/sync.ts')
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  const a = db.addSource({ kind: 'G', name: '订阅甲', url: 'https://example.org/a.rss' })
+  const b = db.addSource({ kind: 'G', name: '订阅乙', url: 'https://example.org/b.rss' })
+  const requests: string[] = []
+  const collector = new Collector(db, async url => {
+    requests.push(url)
+    db.changeSource(a.id, { enabled: false })
+    db.changeSource(b.id, { enabled: false })
+    return response(url, 200, rss, { etag: 'new' })
+  })
+  const result = await collector.run([a, b])
+  assert.deepEqual(requests, [a.url])
+  assert.deepEqual(
+    [result.added, result.succeeded, result.failed, db.cursor(a.id), db.cursor(b.id), db.stories().length],
+    [0, 0, 0, undefined, undefined, 0],
+  )
+})
+
 test('GitHub 项目、发布目录和发布页可直接试读公开 REST 列表；手动提供的 Atom 原址保留', async () => {
   const { sourceUrl } = await import('../src/main/sync.ts')
   const api = 'https://api.github.com/repos/nodejs/node/releases?per_page=20'
@@ -29,7 +51,7 @@ test('部分失败不影响其他来源，无效正文与限流均不推进同�
   const { Collector } = await import('../src/main/sync.ts')
   const db = new Library(':memory:')
   t.after(() => db.close())
-  const [a, b] = db.sources().filter(s => s.kind === 'B' || s.kind === 'C')
+  const [a, b] = db.sources().filter(s => s.enabled && (s.kind === 'B' || s.kind === 'C'))
   const now = Date.now()
   const collect = new Collector(db, async url =>
     response(url, url === a.url ? 200 : 429, rss, { etag: '"123"', 'retry-after': '60' }),

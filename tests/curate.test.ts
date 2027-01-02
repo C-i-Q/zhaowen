@@ -10,6 +10,7 @@ import { Vault } from '../src/main/secrets.ts'
 import { Services } from '../src/main/services.ts'
 import { defaultProvider } from '../src/shared/types.ts'
 import { validateOutput } from '../src/shared/contract.ts'
+import { parseRule } from '../src/shared/interest.ts'
 
 const cloud = { ...defaultProvider, enabled: true }
 const reply = (url: string, obj: unknown) => {
@@ -121,4 +122,84 @@ test('快讯必须引用自己的出处，拒绝把另一条消息的来源移�
     () => {},
   )
   await assert.rejects(() => client.screen([a, b], []), /快讯.*出处/)
+})
+
+test('模型可逐主题指出顺带提及，保留其他匹配；改规则或原稿后重新评估', async t => {
+  const db = new Library(':memory:')
+  const dir = mkdtempSync(join(tmpdir(), 'cw-relevance-'))
+  t.after(() => {
+    db.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const ai = db.putTopic({ ...parseRule('AI'), enabled: true })
+  const other = db.putTopic({ ...parseRule('音乐节'), enabled: true })
+  const item = { ...article, title: '音乐节围绕大模型打造舞台布景', language: 'zh' }
+  const [id] = db.ingest('ithome', [item]).newIds
+  const vault = new Vault(dir, {
+    isEncryptionAvailable: () => false,
+    encryptString: () => Buffer.alloc(0),
+    decryptString: () => '',
+  })
+  const svc = new Services(db, vault, async url =>
+    reply(url, {
+      items: [{ id, category: '文化', importance: 60, relevance: 75, offTopic: [ai.id] }],
+    }),
+  )
+  svc.saveProvider({ slot: 'ai', config: cloud, key: randomUUID() })
+  assert.deepEqual(db.story(id)?.topicIds, [ai.id, other.id])
+  const run = () => svc.curate([id], 0, () => {}, new AbortController().signal)
+  await run()
+  assert.deepEqual(db.story(id)?.topicIds, [other.id])
+  assert.equal(db.stories({ topicId: ai.id }).length, 0)
+  assert.equal(db.stories({ mode: 'search', q: '大模型' })[0].id, id)
+  db.putTopic({ ...ai, include: ['AI', '舞台布景'] })
+  assert.equal(db.stories({ topicId: ai.id }).length, 1)
+  await run()
+  assert.equal(db.stories({ topicId: ai.id }).length, 0)
+  db.ingest('ithome', [{ ...item, title: '音乐节发布开源大模型' }])
+  assert.equal(db.stories({ topicId: ai.id }).length, 1)
+})
+
+test('初筛不得否决未知或停用的关注领域', async t => {
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  const [id] = db.ingest('ithome', [article]).newIds
+  const topic = db.putTopic({ ...parseRule('AI'), enabled: false })
+  const client = new ModelClient(
+    cloud,
+    randomUUID(),
+    async url =>
+      reply(url, {
+        items: [{ id, importance: 44, relevance: 8, category: '其他', offTopic: [topic.id] }],
+      }),
+    () => {},
+  )
+  await assert.rejects(() => client.screen(db.stories(), db.topics()), /主题编号/)
+})
+
+test('模型只审查首稿时，弱相关判断不影响同一事件下另一来源的独立匹配', async t => {
+  const db = new Library(':memory:')
+  t.after(() => db.close())
+  const ai = db.putTopic({ ...parseRule('AI'), enabled: true, sourceIds: ['ars-technica'] })
+  const [id] = db.ingest('ithome', [{ ...article, title: '科技企业介绍业务进展' }]).newIds
+  db.ingest('ars-technica', [{ ...article, title: 'OpenAI releases a new language model' }])
+  const story = db.story(id)!
+  assert.equal(story.origins.length, 2)
+  assert.deepEqual(story.topicIds, [ai.id])
+  const dir = mkdtempSync(join(tmpdir(), 'cw-screen-origin-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const vault = new Vault(dir, {
+    isEncryptionAvailable: () => false,
+    encryptString: () => Buffer.alloc(0),
+    decryptString: () => '',
+  })
+  const svc = new Services(db, vault, async (url, opts) => {
+    const { stories } = JSON.parse(JSON.parse(opts!.body!).messages[1].content)
+    assert.equal(stories[0].originId, story.origins[0].id)
+    return reply(url, { items: [{ id, category: '企业', importance: 55, relevance: 12, offTopic: [ai.id] }] })
+  })
+  svc.saveProvider({ slot: 'ai', config: cloud, key: randomUUID() })
+  await svc.curate([id], 0, () => {}, new AbortController().signal)
+  assert.deepEqual(db.story(id)?.topicIds, [ai.id])
+  assert.equal(db.stories({ topicId: ai.id })[0].id, id)
 })

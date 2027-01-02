@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import type { Brief, Notice, Preferences, Signal, Source, Topic, Usage } from '../shared/types.ts'
 import { defaults } from '../shared/types.ts'
+import { chineseOnly } from '../shared/interest.ts'
 import { randomUUID } from 'node:crypto'
 import { catalog } from './catalog.ts'
 import { canonicalUrl } from './network.ts'
@@ -64,9 +65,14 @@ export class Storage {
           this.db.exec(migrations[i])
           this.db.exec(`PRAGMA user_version=${i + 1}`)
         }
+        // Older builds persisted disabled defaults without recording user interaction.
+        // Apply the requested opt-in once, without resetting other source choices on restart.
+        const firstCommunityRun = !this.get<boolean>('communityDefaults')
         for (const entry of catalog) {
           const stored = this.source(entry.id)
+          const activate = firstCommunityRun && (entry.kind === 'D' || entry.kind === 'E')
           if (
+            !activate &&
             stored?.url === entry.url &&
             stored.name === entry.name &&
             stored.description === entry.description
@@ -80,9 +86,10 @@ export class Storage {
             count: 0,
             ...(moved ? undefined : stored),
             ...entry,
-            enabled: stored?.enabled ?? entry.enabled,
+            enabled: activate || (stored?.enabled ?? entry.enabled),
           })
         }
+        if (firstCommunityRun) this.set('communityDefaults', true)
       })
     } catch (error) {
       this.db.close()
@@ -117,6 +124,8 @@ export class Storage {
     return {
       ...defaults,
       ...saved,
+      publicProxy: this.get<Preferences['publicProxy']>('publicProxy') ?? defaults.publicProxy,
+      ecnuQuick: this.get<boolean>('ecnuQuick') ?? defaults.ecnuQuick,
       ai: { ...defaults.ai, ...saved?.ai },
       fast: { ...defaults.fast, ...saved?.fast },
       search: { ...defaults.search, ...saved?.search },
@@ -124,7 +133,13 @@ export class Storage {
   }
   updatePrefs(changes: Partial<Preferences>) {
     const next = { ...this.prefs(), ...changes }
-    this.set('prefs', next)
+    // The previous release validates the entire prefs object with a closed schema.
+    const { publicProxy, ecnuQuick, ...legacy } = next
+    this.transaction(() => {
+      this.set('prefs', legacy)
+      if (changes.publicProxy !== undefined) this.set('publicProxy', publicProxy)
+      if (changes.ecnuQuick !== undefined) this.set('ecnuQuick', ecnuQuick)
+    })
     return next
   }
   sources(): Source[] {
@@ -209,16 +224,33 @@ export class Storage {
   }
   topics(): Topic[] {
     return this.db
-      .prepare('SELECT value FROM topics ORDER BY rowid')
+      .prepare(
+        `SELECT t.value, p.value AS translated, k.value AS manual FROM topics t
+        LEFT JOIN settings p ON p.name='translatedPosts:'||t.id
+        LEFT JOIN settings k ON k.name='manualIncludes:'||t.id ORDER BY t.rowid`,
+      )
       .all()
-      .map(row => decode(row.value))
+      .map(row => {
+        const topic = decode<Topic>(row.value)
+        if (row.translated === 'true' && chineseOnly(topic.languages)) topic.includeTranslatedPosts = true
+        if (row.manual)
+          topic.manualIncludes = decode<string[]>(row.manual).filter(term => topic.include.includes(term))
+        return topic
+      })
   }
   putTopic(input: Omit<Topic, 'id'> & { id?: string }): Topic {
-    const t = { ...input, id: input.id || randomUUID() }
+    // Older builds validate the topic JSON with a closed schema. Store this option separately.
+    const { includeTranslatedPosts, manualIncludes, ...rule } = input
+    const t: Topic = { ...rule, id: input.id || randomUUID() }
     this.transaction(() => {
       this.db
         .prepare('INSERT INTO topics VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value')
         .run(t.id, JSON.stringify(t))
+      if (includeTranslatedPosts && chineseOnly(t.languages)) t.includeTranslatedPosts = true
+      this.set(`translatedPosts:${t.id}`, t.includeTranslatedPosts)
+      const manual = t.include.filter(term => manualIncludes?.includes(term))
+      if (manual.length) t.manualIncludes = manual
+      this.set(`manualIncludes:${t.id}`, t.manualIncludes)
       for (const s of this.sources())
         if (s.topicId === t.id) {
           this.db.prepare('DELETE FROM cursors WHERE id=?').run(s.id)
@@ -237,6 +269,8 @@ export class Storage {
   deleteTopic(id: string) {
     this.transaction(() => {
       this.db.prepare('DELETE FROM topics WHERE id=?').run(id)
+      this.set(`translatedPosts:${id}`, undefined)
+      this.set(`manualIncludes:${id}`, undefined)
       for (const source of this.sources()) if (source.topicId === id) this.removeSource(source.id)
     })
   }

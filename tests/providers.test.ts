@@ -419,6 +419,142 @@ test('parse、query、screen、digest、brief 完整成功路径且最小化发�
   assert.equal(usageLog.length, 5)
 })
 
+test('仅 ChatECNU 官方 ecnu-plus 的解析、检索词和初筛请求启用高强度思考', async t => {
+  const { ModelClient } = await providers()
+  type RequestCase = {
+    task: string
+    result: unknown
+    call: (client: InstanceType<Providers['ModelClient']>) => Promise<unknown>
+    maxTokens: number
+  }
+  const reasoningTasks: RequestCase[] = [
+    {
+      task: 'parse',
+      result: { name: 'AI 编程工具' },
+      call: client => client.parse(sampleRule.prompt),
+      maxTokens: 512,
+    },
+    {
+      task: 'query',
+      result: { query: 'AI 编程工具 降价' },
+      call: client => client.query(sampleRule),
+      maxTokens: 160,
+    },
+    {
+      task: 'screen',
+      result: { items: [{ id: 'story-1', importance: 82, relevance: 90, category: '工具发布' }] },
+      call: client => client.screen([sampleStory], sampleTopics),
+      maxTokens: 550,
+    },
+  ]
+
+  async function captureRequest(provider: Provider, { result, call }: RequestCase) {
+    const captured: Array<{ url: string; body: string | undefined }> = []
+    const client = new ModelClient(
+      provider,
+      dummyKey,
+      async (url, options) => {
+        captured.push({ url, body: options?.body })
+        return httpJson(url, completion(result, { model: provider.model }))
+      },
+      () => {},
+    )
+    await call(client)
+    assert.equal(captured.length, 1)
+    assert.equal(captured[0].url, `${provider.baseUrl}/chat/completions`)
+    assert.ok(captured[0].body)
+    const body = JSON.parse(captured[0].body) as Record<string, unknown>
+    assert.equal(body.model, provider.model)
+    return body
+  }
+
+  function assertOriginalProtocol(body: Record<string, unknown>, maxTokens: number) {
+    assert.equal(Object.hasOwn(body, 'thinking'), false)
+    assert.equal(Object.hasOwn(body, 'reasoning_effort'), false)
+    assert.equal(body.temperature, 0.1)
+    assert.equal(body.max_tokens, maxTokens)
+  }
+
+  const compatibleProviders: Provider[] = [
+    { ...cloudProvider, baseUrl: 'https://model.example.com/v1' },
+    { ...cloudProvider, baseUrl: 'https://chat.ecnu.edu.cn/other/v1' },
+    { ...cloudProvider, model: 'another-model' },
+  ]
+  for (const task of reasoningTasks) {
+    await t.test(`官方地址：${task.task}`, async () => {
+      const body = await captureRequest(cloudProvider, task)
+      const maxTokens = body.max_tokens
+      assert.deepEqual(
+        {
+          thinking: body.thinking,
+          reasoning_effort: body.reasoning_effort,
+          hasTemperature: Object.hasOwn(body, 'temperature'),
+          increasedTokenBudget:
+            typeof maxTokens === 'number' && Number.isSafeInteger(maxTokens) && maxTokens > task.maxTokens,
+        },
+        {
+          thinking: { type: 'enabled' },
+          reasoning_effort: 'high',
+          hasTemperature: false,
+          increasedTokenBudget: true,
+        },
+      )
+    })
+    for (const provider of compatibleProviders) {
+      await t.test(`其他地址或模型：${task.task}（${provider.baseUrl} ${provider.model}）`, async () => {
+        const body = await captureRequest(provider, task)
+        assertOriginalProtocol(body, task.maxTokens)
+        assert.equal(Object.hasOwn(body, 'response_format'), false)
+      })
+    }
+  }
+
+  const origin = {
+    ...sampleStory.origins[0],
+    title: 'Tool update',
+    excerpt: 'The team plan costs less.',
+    language: 'en',
+  }
+  const translation = { ref: origin.id, title: '工具更新', excerpt: '团队版价格下调。' }
+  const standardTasks: RequestCase[] = [
+    { task: 'test', result: '连接正常', call: client => client.test(), maxTokens: 32 },
+    { task: 'translate', result: translation, call: client => client.translate(origin), maxTokens: 4096 },
+    {
+      task: 'translateBatch',
+      result: { items: [translation] },
+      call: client => client.translateBatch([origin]),
+      maxTokens: 5500,
+    },
+    {
+      task: 'digest',
+      result: {
+        title: '开发工具发布新版',
+        summary: { text: '团队版月费下调。', refs: ['origin-1'] },
+        context: [],
+        impact: [],
+        reason: '命中主题。',
+        category: '工具发布',
+        importance: 80,
+        relevance: 90,
+        uncertain: false,
+      },
+      call: client => client.digest(sampleStory, sampleTopics),
+      maxTokens: 1200,
+    },
+    {
+      task: 'brief',
+      result: { text: '今日关注开发工具降价。', ids: ['story-1'] },
+      call: client => client.brief(sampleBriefEntries),
+      maxTokens: 420,
+    },
+  ]
+  for (const task of standardTasks) {
+    await t.test(`官方地址保留原协议：${task.task}`, async () => {
+      assertOriginalProtocol(await captureRequest(cloudProvider, task), task.maxTokens)
+    })
+  }
+})
+
 test('拒绝无效 JSON、空输出、截断输出、编造 URL、未知引用、缺失证据、超长与指令执行', async () => {
   const { ModelClient } = await providers()
   const usageLog: Usage[] = []

@@ -19,12 +19,14 @@ import { pathToFileURL } from 'node:url'
 import { mkdirSync } from 'node:fs'
 import { Library } from './library.ts'
 import { Collector, PublicError, sourceUrl } from './sync.ts'
+import { Discussions, discussionUrl } from './discussion.ts'
 import { quiet, Scheduler } from './scheduler.ts'
 import { Updater, launchInstaller } from './updates.ts'
 import { Services } from './services.ts'
 import { Vault } from './secrets.ts'
 import { MediaCache } from './media.ts'
 import { verifyPublicUrl, publicUrl } from './network.ts'
+import { createPublicRequest } from './public-network.ts'
 import { platforms } from './search.ts'
 import { registerHandlers } from './ipc.ts'
 import type { Handlers } from '../shared/contract.ts'
@@ -120,10 +122,15 @@ async function start() {
   const db = new Library(join(profile, 'news.sqlite'))
   const previousVisit = db.get<number>('lastVisit')
   const vault = new Vault(join(profile, 'credentials'), safeStorage)
-  const services = new Services(db, vault)
-  const media = new MediaCache(join(profile, 'media'))
+  const publicRequest = createPublicRequest(
+    () => db.prefs().publicProxy,
+    origin => session.defaultSession.resolveProxy(origin),
+  )
+  const services = new Services(db, vault, undefined, publicRequest)
+  const media = new MediaCache(join(profile, 'media'), publicRequest)
   const controller = new AbortController()
-  const collector = new Collector(db, undefined, (s, signal) => services.searchFor(s, signal))
+  const discussions = new Discussions(db, publicRequest, controller.signal)
+  const collector = new Collector(db, publicRequest, (s, signal) => services.searchFor(s, signal))
   const win = (window = createWindow())
   const activeNotifications = new Set<Notification>()
   const notify = (n: Notice) => {
@@ -146,6 +153,8 @@ async function start() {
   }
   const scheduler = new Scheduler(db, {
     time: Date.now,
+    modelRevision: () => services.modelRevision,
+    connectivity: online => services.setOnline(online),
     collect: (sources, now, progress, signal) => collector.run(sources, now, progress, signal),
     enhance: (result, progress, signal) => services.enhance(result, progress, signal),
     translate: (ids, progress, signal) => services.translatePending(ids, progress, signal),
@@ -240,6 +249,15 @@ async function start() {
     refresh: id => scheduler.run(id ? 'source' : 'manual', Date.now(), id),
     cancelRefresh: () => {
       scheduler.cancel()
+    },
+    discussion: id => discussions.read(id, !scheduler.runtime.offline),
+    translateDiscussion: async id =>
+      services.translateDiscussion(id, await discussions.read(id, false), !scheduler.runtime.offline),
+    openDiscussion: async id => {
+      const origin = db.origin(id)
+      if (!origin || !['D', 'E'].includes(origin.kind)) throw new PublicError('找不到这条社区帖子。')
+      const url = await verifyPublicUrl(discussionUrl(origin), controller.signal)
+      await shell.openExternal(url.href)
     },
     openOriginal: async id => {
       const origin = db.origin(id)
@@ -349,6 +367,15 @@ async function start() {
     curate: ({ ids, depth }) => services.curate(ids, depth, () => {}, controller.signal),
     updateState: () => updater.state(),
     checkUpdate: () => updater.check(true),
+    openReleases: async () => {
+      const page = publicUrl(updater.releasePage())
+      if (page.origin !== 'https://github.com') throw new PublicError('无法确认发布页地址。')
+      try {
+        await shell.openExternal(page.href)
+      } catch {
+        throw new PublicError('无法打开发布页，请检查系统默认浏览器。')
+      }
+    },
     setUpdates: ({ repository, automatic, trust }) => {
       const original = updater.state()
       if (!trust && repository && repository !== original.repository)

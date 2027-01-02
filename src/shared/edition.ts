@@ -39,12 +39,33 @@ export function shortExcerpt(text: string, max = 105) {
     .trim()
   return sentence(withoutWireHeader || text, max)
 }
+
+/** On a list or brief, the title has already been shown. Prefer a new sentence
+ * over repeating a wire headline. The source text remains intact in the reader. */
+export function previewText({ title, excerpt }: Pick<Story, 'title' | 'excerpt'>) {
+  const clean = excerpt.replace(/\s+/gu, ' ').trim()
+  if (/^(?:(?:点击)?(?:查看|阅读)(?:原文|全文)|read more|continue reading)\s*[>›»→….]*$/iu.test(clean))
+    return ''
+  const source = clean.replace(/^新华社快讯[：:]\s*/u, '')
+  const first = shortExcerpt(source, source.length)
+  const comparable = (s: string) =>
+    s
+      .normalize('NFKC')
+      .trim()
+      .replace(/[。.!?]+$/gu, '')
+      .replace(/(?<=\p{Script=Han}) +| +(?=\p{Script=Han})/gu, '')
+  if (first && comparable(first) === comparable(title)) {
+    const end = source.indexOf(first) + first.length
+    return sentence(source.slice(end))
+  }
+  return sentence(first)
+}
 const menuText = (s: Story) =>
   /Archive Submissions Search|Calendar RSS Education|Skip to (?:main )?content|跳转到主要内容|网站导航\s+首页/i.test(
     s.excerpt,
   )
 const chinese = (s: Story) =>
-  Boolean(s.digest || s.snippet) ||
+  Boolean(s.digest || s.snippet || s.origins[0].translation) ||
   /^zh\b/i.test(s.origins[0].language || '') ||
   (!s.origins[0].language && /\p{Script=Han}/u.test(s.title))
 export function briefHeadline(brief: Brief) {
@@ -115,7 +136,7 @@ export function buildBrief(input: Story[], now: number, slot: Brief['slot'], sin
   const entries = stories.map(s => ({
     id: s.id,
     title: s.title,
-    summary: shortExcerpt(s.excerpt),
+    summary: previewText(s),
     originIds: s.origins.map(o => o.id),
     model: s.digest?.model ?? s.origins[0].translation?.model ?? s.snippet?.model,
     translated: Boolean(!s.digest && s.origins[0].translation),

@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from 'react'
 import { ArrowRightLeft, Info, KeyRound } from 'lucide-react'
-import { defaultProvider } from '../shared/types.ts'
+import { defaultProvider, isEcnuPlus } from '../shared/types.ts'
 import type { KeyStatus, Provider, SearchConfig, State } from '../shared/types.ts'
 import type { PanelProps } from './panel-types.ts'
 import './services.css'
@@ -252,6 +252,7 @@ export function ModelsPanel({ state, refresh }: PanelProps) {
   const [split, setSplit] = useState<boolean | null>(null)
   const [limit, setLimit] = useState<string | null>(null)
   const [autoTranslate, setTranslate] = useState<boolean | null>(null)
+  const [quick, setQuick] = useState<boolean | null>(null)
   const { pending, notice, setNotice, run } = useFormAction()
   const separate = split ?? state.prefs.split
   const usage = state.usage
@@ -276,12 +277,14 @@ export function ModelsPanel({ state, refresh }: PanelProps) {
               await window.zhaowen.preferences({
                 split: separate,
                 autoTranslate: autoTranslate ?? state.prefs.autoTranslate,
+                ecnuQuick: quick ?? state.prefs.ecnuQuick,
                 analyzeLimit: limit === null ? state.prefs.analyzeLimit : Number(limit),
               })
               await refresh()
               setSplit(null)
               setLimit(null)
               setTranslate(null)
+              setQuick(null)
               return '已保存任务分配与预算'
             })
           }}
@@ -301,7 +304,8 @@ export function ModelsPanel({ state, refresh }: PanelProps) {
             </label>
             <p className="hint sv-hint">
               启用主要模型和自动翻译后，立即开始分批翻译已收录的外文标题和摘录，每轮最多 48
-              篇。译文保存在本机，原文未变时不重复请求。自动翻译独立使用模型额度。
+              篇。打开社区帖子时还会翻译外文原帖与最多 10
+              条评论。译文保存在本机，原文未变时不重复请求。自动翻译独立使用模型额度。
             </p>
             <label className="row">
               <input
@@ -319,9 +323,31 @@ export function ModelsPanel({ state, refresh }: PanelProps) {
               {separate
                 ? '初筛、订阅解析和检索词生成交给初筛模型；主要模型仍负责解读和简报导语。'
                 : '初筛、订阅解析、检索词生成、深度解读和简报导语共用主要模型。'}
+              使用 ChatECNU 官方 ecnu-plus 或 ecnu-max
+              时，解析、检索词生成和初筛采用高思考强度（high），会增加耗时和用量。
             </p>
             {separate && !state.prefs.fast.enabled && (
               <p className="hint sv-hint">保存独立初筛分配前，请先在下方启用并保存初筛模型。</p>
+            )}
+            {isEcnuPlus(separate ? state.prefs.fast : state.prefs.ai) && (
+              <>
+                <label className="row">
+                  <input
+                    type="checkbox"
+                    className="switch"
+                    checked={quick ?? state.prefs.ecnuQuick}
+                    onChange={e => {
+                      setQuick(e.target.checked)
+                      setNotice(null)
+                    }}
+                  />
+                  深度解读为 0 时仍自动生成快讯
+                </label>
+                <p className="hint sv-hint">
+                  更新时，ecnu-plus 将有变化的新闻分成两组同时初筛，最多处理 10
+                  条，使用模型额度。只有一条时只发一次。
+                </p>
+              </>
             )}
             <label className="field sv-numeric">
               每轮深度解读上限
@@ -339,7 +365,8 @@ export function ModelsPanel({ state, refresh }: PanelProps) {
               />
             </label>
             <p className="hint sv-hint">
-              可填 0–12。设为 0 会停止自动初筛、深度解读和简报导语生成，自动翻译、手动整理和主题查询单独控制。
+              可填 0–12。设为 0 会停止自动深度解读和简报导语，只有单独启用的 ecnu-plus
+              快讯会继续初筛。自动翻译、手动整理和主题查询单独控制。
             </p>
             <div className="sv-actions">
               <button className="primary" type="submit" disabled={separate && !state.prefs.fast.enabled}>
@@ -354,7 +381,9 @@ export function ModelsPanel({ state, refresh }: PanelProps) {
       <section className="block sv-block" aria-labelledby="sv-model-data">
         <h3 id="sv-model-data">发送给模型的数据</h3>
         <p className="hint">
-          翻译只将原题、收录的摘录、原始语言和编号发给主要模型。可在文章中点「查看原文」或「查看译文」；切换和离线阅读不再请求服务。
+          翻译向主要模型发送原题、摘录、语言和编号。社区讨论翻译发送外文文字、类型、语言和临时编号，不附加作者或原帖地址。官方
+          ecnu-plus
+          更新时最多同时处理两个请求，检索词生成、新闻初筛、翻译和解读共用。可随时切换原文与译文，离线阅读不再请求服务。
         </p>
         <p className="hint">
           按任务发送订阅描述、主题规则（名称、关键词、排除词、事件类型、地区、语言），或新闻标题、摘录、来源名称和编号、语言、日期、事件编号及不确定性标记。生成简报导语时发送入选事件的标题、摘要、编号和来源数量。请求包含所选模型
@@ -455,7 +484,8 @@ export function SearchPanel({ state, refresh }: PanelProps) {
     <div className="sv-panel">
       <h2 className="panel-title">主动搜索</h2>
       <p className="hint sv-intro">
-        从公开网页索引发现与关注领域相关的更新。主动搜索可独立使用，不要求启用模型。
+        保存搜索设置后，在「关注领域」为主题添加主动搜索，刷新时才会检索。Bing
+        支持中英文分开查询，每个任务每轮最多查两次。
       </p>
       <section className="block sv-block" aria-labelledby="sv-search-service">
         <div className="between sv-section-heading">

@@ -193,6 +193,12 @@ export class Updater {
   state(): UpdateState {
     return { ...this.view }
   }
+  releasePage(): string {
+    if (this.closed || !this.data.repository) throw new UpdateError('请先设置可信的 GitHub 更新仓库。')
+    // Only use the bound repository. Neither release notes nor the renderer
+    // supply a URL, tag, redirect destination or executable file name.
+    return `https://github.com/${repositoryName(this.data.repository)}/releases/latest`
+  }
   close() {
     this.closed = true
     this.operation?.abort()
@@ -379,6 +385,11 @@ export class Updater {
       return final
     } catch (e) {
       await rm(temp, { force: true }).catch(() => {})
+      if (e instanceof NetworkError && !signal.aborted) {
+        if (e.code === 'timeout')
+          throw new UpdateError('安装包下载超时，未安装更新。可重新检查，或在 GitHub 发布页手动下载。')
+        if (e.code === 'offline') throw new UpdateError('安装包下载中断，未安装更新。网络恢复后可重新检查。')
+      }
       throw e
     }
   }

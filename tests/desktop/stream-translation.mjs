@@ -7,7 +7,7 @@ import { Library } from '../../src/main/library.ts'
 import { launch } from './reading.mjs'
 
 /** Prove that a slow translator does not block local reading and that opening a story joins the same work. */
-export async function runSlowTranslation() {
+export async function runSlowTranslation(nested = false, executablePath) {
   const dir = mkdtempSync(resolve('test-results', '翻译队列 '))
   let release
   const wait = new Promise(r => (release = r))
@@ -51,28 +51,64 @@ export async function runSlowTranslation() {
       baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
     },
   })
-  const original = 'Pending translation on an open article'
-  db.ingest('nasa', [
-    {
-      externalId: 'slow',
-      title: original,
-      excerpt: 'A local fixture for the article read during translation.',
-      language: 'en',
-      url: 'https://example.org/article-alpha',
-      publishedAt: Date.now(),
-    },
-  ])
+  const original = nested
+    ? 'Orchard IDE v2.3 releases local indexing'
+    : 'Pending translation on an open article'
+  const now = Date.now() - 10000
+  const [parent] = db.ingest(
+    'nasa',
+    [
+      {
+        externalId: 'slow',
+        title: original,
+        excerpt: 'A local fixture for the article read during translation.',
+        language: 'en',
+        url: 'https://example.org/article-alpha',
+        publishedAt: now,
+      },
+    ],
+    now,
+  ).newIds
+  const child = 'Orchard IDE v2.4 releases local indexing'
+  if (nested) {
+    db.act(parent, 'track', true, now + 1000)
+    const [id] = db.ingest(
+      'ithome',
+      [
+        {
+          externalId: 'other',
+          title: child,
+          excerpt: '已记录的后续材料。',
+          language: 'en',
+          publishedAt: now + 2000,
+          url: 'https://example.org/next',
+        },
+      ],
+      now + 2000,
+    ).newIds
+    db.changeSource('ithome', { enabled: false })
+    assert.equal(db.story(parent).progress[0].storyId, id)
+  }
   db.close()
   let running
   try {
-    const { app, win } = await launch(dir)
+    const { app, win } = await launch(dir, executablePath)
     running = app
     await queued.promise
-    const first = win.locator('[data-story]').first()
+    const first = win.locator(`[data-story="${parent}"]`)
     await first.click()
     const dialog = win.getByRole('dialog', { name: '阅读文章' })
     await dialog.getByRole('heading', { name: original }).waitFor()
+    if (nested) {
+      await dialog.getByRole('button', { name: new RegExp('v2.4') }).click()
+      await win.locator('dialog[open]').last().getByRole('heading', { name: child }).waitFor()
+    }
     release()
+    if (nested) {
+      await win.waitForFunction(async () => !(await window.zhaowen.state()).runtime.busy)
+      await win.keyboard.press('Escape')
+      await win.waitForFunction(() => document.querySelectorAll('dialog[open]').length === 1)
+    }
     await dialog.getByRole('heading', { name: '测试译文：同步后自动加载' }).waitFor({ timeout: 5000 })
     await dialog.getByText('这段自动翻译将出现在当前阅读页面。', { exact: true }).first().waitFor()
     assert.equal(calls, 1)
@@ -88,4 +124,4 @@ export async function runSlowTranslation() {
     rmSync(dir, { recursive: true, force: true, maxRetries: 8 })
   }
 }
-if (import.meta.main) await runSlowTranslation()
+if (import.meta.main) await runSlowTranslation(process.argv.includes('--nested'), process.argv[3])

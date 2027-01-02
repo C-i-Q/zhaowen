@@ -10,13 +10,16 @@ import type {
   Topic,
 } from '../shared/types.ts'
 import { buildBrief, clock, localDay } from '../shared/edition.ts'
+import { isEcnuPlus } from '../shared/types.ts'
 import type { Collection } from './sync.ts'
 import type { Library } from './library.ts'
 
 type Slot = Brief['slot']
-type Progress = (label: string, done: number, total: number) => void
+type Progress = (label: string, done: number, total: number, translatedIds?: string[]) => void
 type Hooks = {
   time?: () => number
+  modelRevision?: () => number
+  connectivity?: (online: boolean) => void
   collect: (sources: Source[], now: number, progress: Progress, signal: AbortSignal) => Promise<Collection>
   notify: (notice: Notice) => boolean
   progress?: (runtime: Runtime) => void
@@ -84,9 +87,12 @@ export class Scheduler {
   private planned = new Set<string>()
   private remainder = new Set<string>()
   private translationRequested = false
+  private translating = false
+  private translationInterrupted = false
   private controller?: AbortController
   private stopped = false
   private issues = new Map<string, Promise<Brief | undefined>>()
+  private emptyIssues = new Map<Slot, { id: string; version: string; checked: number; next: number }>()
   runtime: Runtime
   constructor(db: Library, hooks: Hooks) {
     this.db = db
@@ -101,13 +107,15 @@ export class Scheduler {
       lastSuccess: db.get('lastSuccess'),
     }
   }
-  private publish(values: Partial<Runtime>) {
+  private publish(values: Partial<Runtime>, change?: Pick<Runtime, 'translatedIds' | 'collected'>) {
     this.runtime = { ...this.runtime, ...values }
-    if (!this.stopped) this.hooks.progress?.(this.runtime)
+    if (!this.stopped) this.hooks.progress?.(change ? { ...this.runtime, ...change } : this.runtime)
   }
   setOnline(online: boolean) {
     const wasOffline = this.runtime.offline
     if (online === !wasOffline) return
+    if (!online && this.translating) this.translationInterrupted = true
+    this.hooks.connectivity?.(online)
     this.publish({ offline: !online })
     if (online && wasOffline) void this.run('online')
   }
@@ -202,6 +210,16 @@ export class Scheduler {
   private async execute(reason: SyncReason, now: number, signal: AbortSignal, scope?: Set<string>) {
     const prefs = this.db.prefs(),
       topics = this.db.topics()
+    const revision = this.hooks.modelRevision?.()
+    const sameService = () => {
+      if (signal.aborted || this.stopped || revision !== this.hooks.modelRevision?.()) return false
+      const current = this.db.prefs()
+      return (
+        current.split === prefs.split &&
+        JSON.stringify(current.ai) === JSON.stringify(prefs.ai) &&
+        (!current.split || JSON.stringify(current.fast) === JSON.stringify(prefs.fast))
+      )
+    }
     const enabled = this.db.sources().filter(s => s.enabled && (!scope || scope.has(s.id)))
     const sources = enabled.filter(s => isDue(s, topics, prefs, now, reason))
     if (!this.runtime.offline) for (const s of sources) this.planned.add(s.id)
@@ -209,54 +227,93 @@ export class Scheduler {
     const missing =
       reason === 'translation'
         ? []
-        : dueSlots(now, prefs).filter(slot => !this.db.brief(`${localDay(now)}-${slot}`))
+        : dueSlots(now, prefs).filter(slot => {
+            const id = `${localDay(now)}-${slot}`
+            if (this.db.brief(id)) return false
+            const empty = this.emptyIssues.get(slot)
+            // Recheck after collection and on explicit refresh. A quiet minute with no
+            // changes cannot create new material until the next scheduled publication.
+            return (
+              reason !== 'timer' ||
+              (sources.length > 0 && !this.runtime.offline) ||
+              !empty ||
+              empty.id !== id ||
+              now < empty.checked ||
+              now >= empty.next ||
+              empty.version !== this.db.changeToken()
+            )
+          })
+    const retryAt = this.db.get<number>('translationRetry') ?? 0
+    const resumeTranslation = this.translationInterrupted && now >= retryAt
     const translate =
       !!this.hooks.translate &&
       prefs.ai.enabled &&
       prefs.autoTranslate &&
       !this.runtime.offline &&
-      (sources.length > 0 || manual || ['startup', 'online', 'resume', 'translation'].includes(reason))
+      (resumeTranslation ||
+        sources.length > 0 ||
+        manual ||
+        ['startup', 'online', 'resume', 'translation'].includes(reason))
     if (!sources.length && !manual && !missing.length && !translate) return
-    const progress: Progress = (label, done, total) => this.publish({ busy: true, label, done, total })
+    const progress: Progress = (label, done, total, translatedIds) =>
+      this.publish({ busy: true, label, done, total }, translatedIds?.length ? { translatedIds } : undefined)
     const offline = this.runtime.offline
     let result: Collection = { succeeded: 0, failed: 0, added: 0, changed: [], newIds: [] }
     let aiMessage: string | undefined
     if (sources.length && !offline) {
       progress('正在更新', 0, sources.length)
       result = await this.hooks.collect(sources, now, progress, signal)
+      if (result.changed.length || result.metadataChanged) this.publish({}, { collected: true })
       signal.throwIfAborted()
     }
-    if (translate && this.hooks.translate && !this.runtime.offline) {
-      this.translationRequested = false
+    const enhance = async () => {
+      if (
+        !sources.length ||
+        offline ||
+        this.runtime.offline ||
+        !result.changed.length ||
+        !this.hooks.enhance ||
+        !sameService() ||
+        !(prefs.ai.enabled || (prefs.split && prefs.fast.enabled))
+      )
+        return
       try {
-        aiMessage = (await this.hooks.translate(result.changed, progress, signal)).message || undefined
+        return await this.hooks.enhance(result, progress, signal)
+      } catch {
+        return '模型暂时不可用，已保留来源摘录。'
+      }
+    }
+    // Submit the news batches first. The shared model queue can start a translation
+    // as soon as either batch finishes. A brief still waits for all saved results.
+    const concurrent = isEcnuPlus(prefs.split ? prefs.fast : prefs.ai) && isEcnuPlus(prefs.ai)
+    const news = concurrent ? enhance() : undefined
+    if (translate && this.hooks.translate && !this.runtime.offline && sameService()) {
+      this.translationRequested = false
+      this.translating = true
+      if (resumeTranslation) this.translationInterrupted = false
+      try {
+        const batch = await this.hooks.translate(result.changed, progress, signal)
+        if (!batch.failed && now >= retryAt) this.translationInterrupted = false
+        aiMessage = batch.message || undefined
       } catch {
         aiMessage = '翻译未完成，原文已保留。'
+      } finally {
+        this.translating = false
+        if (signal.aborted) this.translationInterrupted = false
       }
-      signal.throwIfAborted()
     }
     if (reason === 'translation') return
     if (sources.length && !offline) {
-      if (
-        result.changed.length &&
-        (prefs.ai.enabled || (prefs.split && prefs.fast.enabled)) &&
-        this.hooks.enhance
-      ) {
-        try {
-          aiMessage =
-            [aiMessage, await this.hooks.enhance(result, progress, signal)].filter(Boolean).join(' ') ||
-            undefined
-        } catch {
-          aiMessage = '模型暂时不可用，已保留来源摘录。'
-        }
-      }
+      const summary = await (news ?? (signal.aborted ? undefined : enhance()))
+      aiMessage = [summary, aiMessage].filter(Boolean).join(' ') || undefined
+      if (!this.stopped && summary && aiMessage) this.db.set('aiStatus', aiMessage)
       if (!this.stopped) this.deliverUpdates(result, this.hooks.time?.() ?? now)
       signal.throwIfAborted()
     }
     if (!this.stopped && !sources.length) this.deliverUpdates(result, this.hooks.time?.() ?? now)
     for (const slot of missing) {
       signal.throwIfAborted()
-      await this.makeBrief(slot, now, false, signal)
+      await this.makeBrief(slot, now, false, signal, sameService())
     }
     signal.throwIfAborted()
     if (!manual && (!sources.length || offline)) return
@@ -330,12 +387,10 @@ export class Scheduler {
       }
     }
     if (!important) return
-    const ids = new Set(result.newIds)
     const candidates = this.db
-      .stories({ limit: 250 }, now)
+      .candidates(now, now - 3 * 3600_000, now + 60_000, result.newIds)
       .filter(
         s =>
-          ids.has(s.id) &&
           !progresses.has(s.id) &&
           s.score >= 85 &&
           s.topicIds.length &&
@@ -351,15 +406,23 @@ export class Scheduler {
     now = Date.now(),
     manual = true,
     signal = new AbortController().signal,
+    allowModel = true,
   ): Promise<Brief | undefined> {
     const id = `${localDay(now)}-${slot}`
     const pending = this.issues.get(id)
     if (pending) return pending
-    const task = this.issue(id, slot, now, manual, signal).finally(() => this.issues.delete(id))
+    const task = this.issue(id, slot, now, manual, signal, allowModel).finally(() => this.issues.delete(id))
     this.issues.set(id, task)
     return task
   }
-  private async issue(id: string, slot: Slot, now: number, manual: boolean, signal: AbortSignal) {
+  private async issue(
+    id: string,
+    slot: Slot,
+    now: number,
+    manual: boolean,
+    signal: AbortSignal,
+    allowModel: boolean,
+  ) {
     const previous = this.db.brief(id)
     if (previous && !manual) return previous
     const prefs = this.db.prefs()
@@ -371,13 +434,27 @@ export class Scheduler {
       slot === 'evening' ? this.db.brief(`${localDay(now)}-morning`)?.entries.map(e => e.id) : [],
     )
     const candidates = this.db
-      .stories({}, now)
+      .candidates(now, since, until)
       .filter(
         s => !covered.has(s.id) && (slot === 'morning' && split && !manual ? s.time < morning : s.time <= now),
       )
     let issue = buildBrief(candidates, now, slot, since)
-    if (!issue) return previous
+    if (!issue) {
+      if (!manual)
+        this.emptyIssues.set(slot, {
+          id,
+          version: this.db.changeToken(),
+          checked: now,
+          next: Math.min(
+            this.db.nextPublication(now),
+            slot === 'morning' && prefs.eveningEnabled && !split ? timeToday(now, prefs.evening) : Infinity,
+          ),
+        })
+      return previous
+    }
+    this.emptyIssues.delete(slot)
     if (
+      allowModel &&
       !this.runtime.offline &&
       this.hooks.writeLead &&
       prefs.ai.enabled &&
@@ -390,7 +467,7 @@ export class Scheduler {
       }
     }
     if (this.stopped || signal.aborted) return
-    this.db.saveBrief(issue)
+    this.db.saveDraft(issue, candidates)
     if (!manual)
       this.send({
         id: `brief:${id}`,

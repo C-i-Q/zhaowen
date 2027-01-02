@@ -78,6 +78,14 @@ export class StoryIndex {
   private prints = new Map<string, Print>()
   private byWord = new Map<string, Set<string>>()
   add(id: string, item: Headline) {
+    const previous = this.prints.get(id)
+    if (previous) {
+      for (const word of [...previous.words, `=${previous.clean}`]) {
+        const ids = this.byWord.get(word)
+        ids?.delete(id)
+        if (!ids?.size) this.byWord.delete(word)
+      }
+    }
     const print = fingerprint(item)
     this.prints.set(id, print)
     for (const word of [...print.words, `=${print.clean}`]) {

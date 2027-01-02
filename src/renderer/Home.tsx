@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { ArrowRight, Check, ChevronDown, Plus, Sparkles, Sunrise, Sunset, Zap } from 'lucide-react'
 import { briefHeadline, edition, localDay, sentence } from '../shared/edition.ts'
 import type { Brief, Story } from '../shared/types.ts'
@@ -14,9 +14,22 @@ type Props = {
   refresh: () => void
   more: () => void
   canLoad: boolean
+  empty: ReactNode
+  loading: boolean
 }
 
-export function Home({ actions, stories, openPanel, read, onboardingDone, refresh, more, canLoad }: Props) {
+export function Home({
+  actions,
+  stories,
+  openPanel,
+  read,
+  onboardingDone,
+  refresh,
+  more,
+  canLoad,
+  empty,
+  loading,
+}: Props) {
   const { state } = actions
   const [expanded, expand] = useState(false)
   const [fullQuick, toggleQuick] = useState(false)
@@ -187,40 +200,42 @@ export function Home({ actions, stories, openPanel, read, onboardingDone, refres
               : '本地整理 · 原题与摘录来自所列来源，未生成 AI 解读。'}
           </footer>
         </>
-      ) : (
-        <Empty
-          title={
-            state.runtime.busy
-              ? '正在收集公开报道'
-              : !enabled
-                ? '还没有启用来源'
-                : state.runtime.offline
-                  ? '当前处于离线状态'
-                  : state.runtime.report?.failed
-                    ? '本次未获取到可读内容'
-                    : '还没有可显示的报道'
-          }
-          detail={
-            state.runtime.busy
-              ? '更新会在后台继续，你可以先设置关注领域。'
-              : !enabled
-                ? '从官方发布、媒体、社区或自定义订阅中选择。'
-                : '可以检查来源状态，或稍后再次刷新。'
-          }
-        >
-          {!state.runtime.busy && (
-            <div className="row">
-              <button className="secondary" onClick={() => openPanel('sources')}>
-                查看来源
-              </button>
-              {enabled && (
-                <button className="primary" onClick={refresh}>
-                  立即刷新
+      ) : loading ? null : (
+        (empty ?? (
+          <Empty
+            title={
+              state.runtime.busy
+                ? '正在收集公开报道'
+                : !enabled
+                  ? '还没有启用来源'
+                  : state.runtime.offline
+                    ? '当前处于离线状态'
+                    : state.runtime.report?.failed
+                      ? '本次未获取到可读内容'
+                      : '还没有可显示的报道'
+            }
+            detail={
+              state.runtime.busy
+                ? '更新会在后台继续，你可以先设置关注领域。'
+                : !enabled
+                  ? '从官方发布、媒体、社区或自定义订阅中选择。'
+                  : '可以检查来源状态，或稍后再次刷新。'
+            }
+          >
+            {!state.runtime.busy && (
+              <div className="row">
+                <button className="secondary" onClick={() => openPanel('sources')}>
+                  查看来源
                 </button>
-              )}
-            </div>
-          )}
-        </Empty>
+                {enabled && (
+                  <button className="primary" onClick={refresh}>
+                    立即刷新
+                  </button>
+                )}
+              </div>
+            )}
+          </Empty>
+        ))
       )}
     </>
   )

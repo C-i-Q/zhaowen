@@ -19,16 +19,21 @@
 | C 海外媒体 | [ScienceDaily](https://www.sciencedaily.com/rss/top/science.xml) | 停用 | 英文科学新闻 RSS。 |
 | C 海外媒体 | [ESPN](https://www.espn.com/espn/rss/news) | 停用 | 英文体育新闻 RSS，主要覆盖北美赛事。 |
 | C 海外媒体 | [TechCrunch](https://techcrunch.com/feed/) | 停用 | 英文 RSS，覆盖创业、投融资与科技产业。 |
-| D 海外社区 | [Hacker News](https://hn.algolia.com/api/v1/search_by_date?tags=front_page&hitsPerPage=30) | 停用 | 读取 Algolia 的公开首页条目，单次请求最多 30 条；有外链时指向原文，否则指向讨论。 |
-| D 海外社区 | [X](https://x.com/) | 未订阅 | 通过 H 限定 `x.com` 检索公开索引，时效与完整性受登录墙和索引覆盖限制。 |
-| D 海外社区 | [Reddit](https://reddit.com/) | 未订阅 | 通过 H 限定 `reddit.com` 检索公开索引，无法直接获取实时帖文或私密版块。 |
-| E 国内社区 | [开源中国 · 开源资讯](https://www.oschina.net/news/rss) | 停用 | 中文技术资讯 RSS，只覆盖资讯频道。 |
-| E 国内社区 | [少数派 · 精选](https://sspai.com/feed) | 停用 | 中文 RSS，只覆盖公开订阅中的精选文章。 |
-| E 国内社区 | [B站](https://bilibili.com/) | 未订阅 | 通过 H 限定 `bilibili.com` 检索公开索引，不保证视频信息、评论或最新动态的完整性。 |
-| E 国内社区 | [知乎](https://zhihu.com/) | 未订阅 | 通过 H 限定 `zhihu.com` 检索公开索引，受登录墙及收录范围限制。 |
-| E 国内社区 | [微博](https://weibo.com/) | 未订阅 | 通过 H 限定 `weibo.com` 检索公开索引，无法获取实时流或登录可见内容。 |
-| E 国内社区 | [小红书](https://xiaohongshu.com/) | 未订阅 | 通过 H 限定 `xiaohongshu.com` 检索公开索引，正文及新笔记常受登录墙限制。 |
-| E 国内社区 | [公众号](https://mp.weixin.qq.com/) | 未订阅 | 通过 H 限定 `mp.weixin.qq.com` 检索公开索引，无法稳定覆盖全部公众号或历史更新。 |
+| D 海外社区 | [Hacker News](https://hn.algolia.com/api/v1/search_by_date?tags=front_page&hitsPerPage=30) | 启用 | Algolia 公开首页最多 30 条。外链和讨论分开，打开可读顶层评论。 |
+| D 海外社区 | [X](https://x.com/) | 启用 | 从 Hacker News 分享中筛选 X 状态链接。点开时尝试从 `publish.x.com/oembed` 提取原作者和公开文字；评论来自 Hacker News，X 回复需到原站查看。 |
+| D 海外社区 | [Reddit](https://reddit.com/) | 启用 | 读取 Hacker News 分享标题、链接和分享页讨论。Reddit 原帖与回复在原站查看。 |
+| D 海外社区 | [YouTube](https://www.youtube.com/) | 启用 | Hacker News 分享的视频链接、分享标题和分享页公开讨论。 |
+| D 海外社区 | [GitHub · Codex](https://github.com/openai/codex/issues) | 启用 | 从近期更新的公开问题列表中过滤 PR，最多取 15 条 Issue。打开读取公开评论。 |
+| E 国内社区 | [开源中国 · 开源资讯](https://www.oschina.net/news/rss) | 启用 | 资讯频道 RSS；评论在原站查看。 |
+| E 国内社区 | [少数派 · 精选](https://sspai.com/feed) | 启用 | 公开订阅中的精选文章；评论在原站查看。 |
+| E 国内社区 | [B 站](https://www.bilibili.com/v/popular/all) | 启用 | 热门视频标题、简介和可见顶层评论，无视频转录或楼中楼。 |
+| E 国内社区 | [V2EX](https://www.v2ex.com/api/topics/hot.json) | 启用 | 公开热门主题和 `replies/show.json` 回复。 |
+| E 国内社区 | [Emacs China](https://emacs-china.org/latest.rss) | 启用 | 公开 RSS 新主题和帖子首批普通回复。 |
+| E 国内社区 | [openSUSE 中文论坛](https://forum.suse.org.cn/latest.rss) | 启用 | 公开 RSS 新主题和帖子首批普通回复。 |
+| E 国内社区 | [知乎](https://zhihu.com/) | 启用 | 限站公开索引中的问题、回答和专栏链接。 |
+| E 国内社区 | [微博](https://weibo.com/) | 启用 | 限站公开索引中的微博详情链接。 |
+| E 国内社区 | [小红书](https://xiaohongshu.com/) | 启用 | 限站公开索引中的笔记链接，文字与图片常受登录限制。 |
+| E 国内社区 | [公众号](https://mp.weixin.qq.com/) | 启用 | 限站公开索引中的文章链接，不保证覆盖最新更新。 |
 | F 学术与技术 | [arXiv · 人工智能](https://export.arxiv.org/api/query?search_query=cat%3Acs.AI&sortBy=submittedDate&sortOrder=descending&start=0&max_results=10) | 停用 | 通过公开 Atom 接口按提交时间倒序查询 `cs.AI` 分类的 10 条预印本，指向论文摘要页。 |
 | F 学术与技术 | [GitHub · Node.js 发布](https://api.github.com/repos/nodejs/node/releases?per_page=20) | 停用 | 从 GitHub 公开接口取最近 20 条发布，使用 `published_at`，保留版本发布原页，标注预发布。 |
 | F 学术与技术 | [arXiv 关键词](https://export.arxiv.org/api/query) | 未添加 | 按词查询公开预印本，按提交时间倒序取前 10 条，链接指向摘要页。预印本不等于正式发表。 |
@@ -36,7 +41,11 @@
 | G 自定义订阅 | 公开订阅或网站；公开 GitHub 项目或发布页 | 无内置来源 | 支持 RSS、Atom、JSON Feed；可发现网页声明的订阅。GitHub 项目或发布页使用公开 Releases API；也可手动粘贴 `releases.atom` 地址。 |
 | H 主动搜索 | Bing、Brave、Tavily、SearXNG（见下表） | 搜索停用；无内置订阅 | 按启用的主题查全网公开索引或限定域名。搜索结果受服务可用性、索引覆盖和日期字段限制。 |
 
-X、Reddit、B站、知乎、微博、小红书和公众号的站点按钮只是公开索引入口。若另有你有权使用、无需登录或携带凭据的公开订阅，可通过 G 添加。朝闻不直连这七个平台的 API，也不会使用浏览器登录态或绕过访问限制。RSS、Atom 和搜索结果的正文或摘录范围取决于上游提供的内容。
+1.0.2 首次使用时一次性开启全部内置社区来源，之后保留个人开关。帖子按标题和摘录进入对应关注领域，与新闻共用列表、速览和简报。转帖按同一事件保留多个出处。主题仅收中文原稿时可另外勾选纳入有中文译文的外文社区帖。按来源查找已入库的帖子可用全库搜索。
+
+X、Reddit 和 YouTube 各从 Algolia 中取最多 15 条合格的分享，日期、标题及分享者均来自 Hacker News。知乎、微博、小红书和公众号通过 Bing RSS 自动查询固定的「人工智能 科技」及站点限制，只保存命中原站路径的链接及索引摘录，可能返回零条。此操作不发送个人关注规则，独立于 H 主动搜索。「按站点搜索」可另加自定义主题任务。无浏览器登录态导入。
+
+打开帖子时，主进程为有公开评论的站点读取最多 10 条回复；先显示 3 条，可展开查看其余内容。10 分钟内复用快照；断网、停用、限流或更新失败时仍可看已保存的讨论。评论、X 公开嵌入文字不参与新闻排序和提醒。若启用了主要模型与自动翻译，阅读时会批量发送待译的外文内容、类型、语种和临时编号，不附带平台作者、原帖地址或关注规则，按内容缓存并允许切换。关闭来源会停止更新，旧资料仍可读。只有点击原文或讨论链接时才会打开系统浏览器。
 
 订阅 GitHub 仓库只收录版本说明和发布页链接，不下载安装附件。它和朝闻本身的「关于与更新」分开。GitHub 的匿名访问受 IP 请求额度限制，订阅较多仓库时建议降低刷新频率。
 
@@ -55,6 +64,15 @@ X、Reddit、B站、知乎、微博、小红书和公众号的站点按钮只是
 | SearXNG | 自建实例的 `/search` | 填写朝闻可访问的公开 HTTPS 基址（不带查询参数或片段），实例必须允许返回 JSON，不支持内网或回环端点。覆盖范围取决于实例及其上游。 |
 
 搜索默认取近 7 天，可改为 1–365 天。日期未知的链接仍可能出现，这类条目显示发现时间；日期不明或新近发现，不代表文章最近发布。每次主动搜索最多保留 20 个通过站点范围、去重和公开链接检查的结果。
+
+## 主题匹配与网络（1.0.1 本地构建）
+
+- 主题规则中的「报道语言」指原稿，保存译文不会改变语种。已有中文限定请按需改成 `zh、en` 或留空。`Ctrl + K` 搜的是本机已有材料。检索任务在来源管理中属于 H；如果设置了主题来源白名单，记得同时选中这个任务。
+- 原稿允许中英文时，Bing 可用一次模型请求生成中英文检索词，再分两次检索并去重。宽泛 AI 主题没有模型也能双语检索。其他引擎保持每轮一次。Bing 可能返回网站主页、词典和导购信息，宽泛 AI 主题会对这类结果做额外筛选；建议同时订阅 OpenAI News、TechCrunch 或 arXiv · 人工智能，保留原始出处和发布日期。
+- 两种查询交替取结果，合计最多 20 条。若第二次查询限流，已验证的第一批仍可阅读，来源显示限流和下次允许请求的时间。Bing 的语种使用条目标题、摘要估算，可能与原网页不一致。
+- 「常规与提醒 → 公开资讯连接方式」影响公开 HTTPS 订阅、社区帖子和评论、试读、配图和 Bing。默认直连超时或连接失败时尝试一次系统指定的本机 HTTP 代理。「优先用系统代理」在系统返回首选回环 HTTP 代理时先走该代理，否则直连；「仅直连」关闭代理尝试。模型、Brave、Tavily、SearXNG、程序更新使用原来的连接方式，点击原文后由系统浏览器处理。
+- 1.0.2 的 X 公开嵌入、V2EX 热帖和回复这三个固定 HTTPS 端点在校验公网解析结果后支持本机代理按域名选路。其余地址继续按已校验的 IP 建立隧道。
+- 不修改 Windows 代理设置。仅支持本机 `127.0.0.1`、`localhost` 或 `[::1]` 上无需认证的 HTTP CONNECT 代理；代理能看到目标 IP 和端口，通常也能看到 TLS 主机名。程序仍在本机解析和校验公网地址，使用原域名认证 HTTPS 证书。无法解决 DNS 不可用、非公网解析或站点要求登录、订阅、验证码的问题。收到 401、403 或 429 时不会改用代理重试。
 
 ## 隐私、额度与排查
 

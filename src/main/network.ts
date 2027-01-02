@@ -3,12 +3,14 @@ import type { LookupAddress } from 'node:dns'
 import dns from 'node:dns/promises'
 import http from 'node:http'
 import https from 'node:https'
+import tls from 'node:tls'
 import { isIP, type LookupFunction } from 'node:net'
 import { Transform, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 import ipaddr from 'ipaddr.js'
 
+export type LocalProxy = { host: '127.0.0.1' | '::1'; port: number }
 export type RequestOptions = {
   method?: 'GET' | 'POST' | 'HEAD'
   headers?: Record<string, string>
@@ -20,6 +22,7 @@ export type RequestOptions = {
   onChunk?: (bytes: Uint8Array) => Promise<void>
   allowLoopback?: boolean
   signal?: AbortSignal
+  proxy?: (origin: string) => Promise<LocalProxy | undefined>
 }
 
 export type HttpResult = {
@@ -215,6 +218,22 @@ function networkError(error: unknown, signal: AbortSignal, timeout: NetworkError
   return new NetworkError('offline')
 }
 
+// OS DNS and system proxy resolution cannot themselves be interrupted.
+async function interruptible<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let abort!: () => void
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    abort = () => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+  })
+  try {
+    const result = await Promise.race([work, cancelled])
+    signal.throwIfAborted()
+    return result
+  } finally {
+    signal.removeEventListener('abort', abort)
+  }
+}
+
 async function approvedAddresses(target: Destination, signal: AbortSignal): Promise<LookupAddress[]> {
   signal.throwIfAborted()
   const family = isIP(target.hostname)
@@ -224,33 +243,16 @@ async function approvedAddresses(target: Destination, signal: AbortSignal): Prom
       { address: '::1', family: 6 },
       { address: '127.0.0.1', family: 4 },
     ]
-
-  // The OS lookup itself cannot be interrupted. Release the caller as soon as the deadline or signal fires.
-  let abort!: () => void
-  const cancelled = new Promise<never>((_resolve, reject) => {
-    abort = () => reject(signal.reason)
-    signal.addEventListener('abort', abort, { once: true })
+  const lookup = dns.lookup(`${target.hostname}.`, { all: true, order: 'verbatim' }).catch((error: unknown) => {
+    const code = (error as NodeJS.ErrnoException | null)?.code
+    if (code === 'ENOTFOUND' || code === 'ENODATA') throw new NetworkError('invalid')
+    throw error
   })
-  try {
-    const lookup = dns
-      .lookup(`${target.hostname}.`, { all: true, order: 'verbatim' })
-      .catch((error: unknown) => {
-        const code = (error as NodeJS.ErrnoException | null)?.code
-        if (code === 'ENOTFOUND' || code === 'ENODATA') throw new NetworkError('invalid')
-        throw error
-      })
-    const addresses = await Promise.race([lookup, cancelled])
-    signal.throwIfAborted()
-    if (!addresses.length) throw new NetworkError('offline')
-    if (
-      addresses.some(({ address, family }) => isIP(address) !== family || addressScope(address) !== 'public')
-    ) {
-      throw new NetworkError('blocked')
-    }
-    return addresses
-  } finally {
-    signal.removeEventListener('abort', abort)
-  }
+  const addresses = await interruptible(lookup, signal)
+  if (!addresses.length) throw new NetworkError('offline')
+  if (addresses.some(({ address, family }) => isIP(address) !== family || addressScope(address) !== 'public'))
+    throw new NetworkError('blocked')
+  return addresses
 }
 
 export async function verifyPublicUrl(input: string, external?: AbortSignal): Promise<URL> {
@@ -294,13 +296,65 @@ function pinnedLookup(addresses: LookupAddress[]): LookupFunction {
   }
 }
 
-function openResponse(
+/** A local HTTP proxy transports TLS to a previously approved address. The origin
+ * hostname is retained for SNI, certificate validation and the HTTP Host header. */
+function tunnelAgent(proxy: LocalProxy, target: Destination, address: LookupAddress, signal: AbortSignal) {
+  if (
+    !['127.0.0.1', '::1'].includes(proxy.host) ||
+    !Number.isInteger(proxy.port) ||
+    proxy.port < 1 ||
+    proxy.port > 65535
+  )
+    throw new NetworkError('blocked')
+  const ip = address.family === 6 ? `[${address.address}]` : address.address
+  // These fixed public endpoints require hostname routing on some local proxies.
+  // DNS has already passed the public-address check. Never let arbitrary feed
+  // names, paths, credentials or nonstandard ports choose a CONNECT hostname.
+  const { origin, pathname } = target.url
+  const named =
+    (origin === 'https://publish.x.com' && pathname === '/oembed') ||
+    (origin === 'https://www.v2ex.com' && ['/api/topics/hot.json', '/api/replies/show.json'].includes(pathname))
+  const authority = named ? `${target.hostname}:443` : `${ip}:${target.url.port || 443}`
+  return new Promise<https.Agent>((resolve, reject) => {
+    const req = http.request({
+      hostname: proxy.host,
+      port: proxy.port,
+      method: 'CONNECT',
+      path: authority,
+      headers: { host: authority },
+      agent: false,
+      signal,
+    })
+    req.once('error', reject)
+    req.once('connect', (res, socket, head) => {
+      if (signal.aborted || res.statusCode !== 200 || head.length) {
+        socket.destroy()
+        reject(new NetworkError('offline'))
+        return
+      }
+      const agent = new https.Agent({ keepAlive: false, maxCachedSessions: 0 })
+      agent.createConnection = () =>
+        tls.connect({
+          socket,
+          host: target.hostname,
+          servername: isIP(target.hostname) ? undefined : target.hostname,
+          rejectUnauthorized: true,
+          ALPNProtocols: ['http/1.1'],
+        })
+      resolve(agent)
+    })
+    req.end()
+  })
+}
+
+async function openResponse(
   target: Destination,
   addresses: LookupAddress[],
   method: Method,
   headers: Record<string, string>,
   body: string | undefined,
   signal: AbortSignal,
+  proxy?: LocalProxy,
 ): Promise<http.IncomingMessage> {
   const { url, hostname } = target
   const transport = url.protocol === 'https:' ? https : http
@@ -319,7 +373,9 @@ function openResponse(
     method,
     headers: requestHeaders,
     lookup: pinnedLookup(addresses),
-    agent: false,
+    agent: proxy
+      ? await tunnelAgent(proxy, target, addresses.find(a => a.family === 4) ?? addresses[0], signal)
+      : false,
     signal,
     autoSelectFamily: true,
     rejectUnauthorized: true,
@@ -489,7 +545,18 @@ export async function request(input: string, options: RequestOptions = {}): Prom
     for (let redirects = 0; ; redirects++) {
       signal.throwIfAborted()
       const addresses = loopbackPeer ? [loopbackPeer] : await approvedAddresses(target, signal)
-      const response = await openResponse(target, addresses, method, headers, body, signal)
+      let proxy: LocalProxy | undefined
+      if (options.proxy) {
+        if (
+          target.loopback ||
+          target.url.protocol !== 'https:' ||
+          method !== 'GET' ||
+          !anonymousUrl(target.url)
+        )
+          throw new NetworkError('blocked')
+        proxy = await interruptible(options.proxy(target.url.origin), signal)
+      }
+      const response = await openResponse(target, addresses, method, headers, body, signal, proxy)
       try {
         signal.throwIfAborted()
         const status = response.statusCode ?? 0

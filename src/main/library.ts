@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { setImmediate as yieldToReader } from 'node:timers/promises'
 import type { SQLInputValue } from 'node:sqlite'
 import type {
   Action,
@@ -13,9 +14,9 @@ import type {
   Topic,
   Translation,
 } from '../shared/types.ts'
-import { evaluate, learn } from '../shared/interest.ts'
-import { isForeign } from '../shared/language.ts'
-import { sentence, shortExcerpt } from '../shared/edition.ts'
+import { chineseOnly, learn, matchesTopic, prepareEvaluation } from '../shared/interest.ts'
+import { inferLanguage, isForeign } from '../shared/language.ts'
+import { previewText, sentence, shortExcerpt } from '../shared/edition.ts'
 import type { FeedItem } from './feeds.ts'
 import { Storage, decode } from './storage.ts'
 import { canonicalUrl, contentUrl } from './network.ts'
@@ -36,7 +37,22 @@ type EventRow = {
   articles: string
   developments: string
 }
-type Screen = { importance: number; relevance: number; category: string; snippet?: Snippet }
+type Screen = {
+  importance: number
+  relevance: number
+  category: string
+  snippet?: Snippet
+  offTopic?: string[]
+}
+
+// Bind a negative judgement to the rule the model actually saw, even if the user
+// edits it while screening. Avoid storing a copy of the rule in searchable text.
+function ruleVersion(t: Topic) {
+  const fields = [t.id, t.name, t.include, t.exclude, t.eventTypes, t.regions, t.languages, t.sourceIds]
+  if (t.includeTranslatedPosts) fields.push('translatedPosts')
+  if (t.manualIncludes?.length) fields.push(t.manualIncludes)
+  return createHash('sha256').update(JSON.stringify(fields)).digest('base64url')
+}
 const columns = { read: 'read', save: 'saved', track: 'tracked', dismiss: 'dismissed' } as const
 const order = {
   home: 'e.time',
@@ -47,7 +63,7 @@ const order = {
   dismissed: 'm.dismissed',
 }
 const requireMark = {
-  home: '1',
+  home: 'm.dismissed IS NULL',
   search: '1',
   tracked: 'm.tracked IS NOT NULL',
   history: 'm.read IS NOT NULL',
@@ -60,11 +76,16 @@ const view = `SELECT e.*,m.read,m.saved,m.tracked,m.dismissed,
     FROM progress p WHERE p.event=e.id) developments
   FROM events e LEFT JOIN marks m ON m.event=e.id`
 
-function inferLanguage(text: string) {
-  if (/[\u3040-\u30ff]/.test(text)) return 'ja'
-  if (/\p{Script=Han}/u.test(text)) return 'zh'
-  if (/[a-z]{3}/i.test(text)) return 'en'
-}
+// Search the text a reader can actually see, not JSON field names, origin IDs,
+// scores or the fingerprints of rejected subscription rules.
+const analysisText = `CASE WHEN e.digest IS NOT NULL THEN concat_ws(' ',
+  e.digest->>'$.title',e.digest->>'$.summary.text',e.digest->>'$.reason',e.digest->>'$.category',
+  (SELECT group_concat(value->>'$.text',' ') FROM json_each(e.digest,'$.context')),
+  (SELECT group_concat(value->>'$.text',' ') FROM json_each(e.digest,'$.impact')))
+  WHEN e.screen IS NOT NULL THEN concat_ws(' ',e.screen->>'$.category',
+    CASE WHEN (SELECT o.data->>'$.translation.title' FROM origins o WHERE o.event=e.id
+      AND o.data->>'$.title'=e.title ORDER BY o.rowid LIMIT 1) IS NULL THEN
+      concat_ws(' ',e.screen->>'$.snippet.title', e.screen->>'$.snippet.summary.text') END) END`
 
 function excerptChange(before: string, after: string) {
   const normalize = (value: string) => value.normalize('NFKC').replace(/[\s，。！？,!?、；;:：]+/gu, '')
@@ -87,23 +108,40 @@ function changeDelta(before: Signal[], after: Signal[]) {
     .filter(d => d.weight)
 }
 
-function ranked(row: EventRow, topics: Topic[], signals: Signal[], now: number): Story {
+function translateEntry(entry: Brief['entries'][number], original: Origin, value: Translation) {
+  if (
+    entry.model ||
+    entry.originIds[0] !== original.id ||
+    entry.title !== original.title ||
+    (entry.summary !== previewText(original) && entry.summary !== shortExcerpt(original.excerpt))
+  )
+    return false
+  entry.title = value.title
+  entry.summary = previewText(value)
+  entry.model = value.model
+  entry.translated = true
+  return true
+}
+
+function ranked(row: EventRow, topics: Topic[], assess: ReturnType<typeof prepareEvaluation>): Story {
   const origins = decode<Origin[]>(row.articles)
   const headlineIndex = origins.findIndex(o => o.title === row.title)
   if (headlineIndex > 0) origins.unshift(...origins.splice(headlineIndex, 1))
   const digest = row.digest ? decode<Digest>(row.digest) : undefined
-  const screen: Screen | undefined = digest ?? (row.screen ? decode<Screen>(row.screen) : undefined)
+  const screened = row.screen ? decode<Screen>(row.screen) : undefined
+  const offTopic = screened?.offTopic?.length
+    ? new Set(topics.filter(t => screened.offTopic!.includes(ruleVersion(t))).map(t => t.id))
+    : undefined
+  const screen: Screen | undefined = digest ?? screened
   const snippet = screen?.snippet
   const progress = decode<Progress[]>(row.developments)
   const translated = digest ?? snippet
   const assessments = origins
-    .map(o => {
+    .map((o, index) => {
       const analysis = translated?.summary.refs.includes(o.id) ? translated : undefined
-      if (!analysis && !o.translation) return evaluate(o, topics, signals, now)
-      // The translation can match a Chinese topic; language restrictions still use the source language.
-      const title = [o.title, o.translation?.title, analysis?.title].filter(Boolean).join(' / ')
-      const excerpt = [o.excerpt, o.translation?.excerpt, analysis?.summary.text].filter(Boolean).join(' / ')
-      return evaluate({ ...o, title, excerpt }, topics, signals, now)
+      const item = analysis ? { ...o, analysis: { title: analysis.title, excerpt: analysis.summary.text } } : o
+      // The screener sees only the lead origin. Revisions invalidate this screen.
+      return assess(item, index === 0 ? offTopic : undefined)
     })
     .sort((a, b) => b.score - a.score)
   const best = assessments[0]
@@ -150,8 +188,26 @@ function ranked(row: EventRow, topics: Topic[], signals: Signal[], now: number):
   }
 }
 
-export type Ingestion = { added: number; accepted: number; changed: string[]; newIds: string[] }
+export type Ingestion = {
+  added: number
+  accepted: number
+  changed: string[]
+  newIds: string[]
+  metadataChanged?: boolean
+}
 export class Library extends Storage {
+  private topicPage?: { key: string; ids: string[] }
+
+  changeToken() {
+    return JSON.stringify(
+      this.db.prepare('SELECT total_changes() local, data_version FROM pragma_data_version').get(),
+    )
+  }
+  nextPublication(now: number) {
+    const row = this.db.prepare('SELECT min(time) AS next FROM events WHERE time>?').get(now)
+    return row?.next ? Number(row.next) : Infinity
+  }
+
   /** The overlap limits new discoveries, never corrections to an existing source item. */
   withinWindow(sourceId: string, items: FeedItem[], since: number) {
     const known = this.db.prepare('SELECT 1 FROM origins WHERE source=? AND canonical=?')
@@ -169,19 +225,26 @@ export class Library extends Storage {
   ingest(sourceId: string, items: FeedItem[], now = Date.now()): Ingestion {
     const source = this.source(sourceId)
     if (!source) throw new Error('此来源已移除。')
-    const index = new StoryIndex()
-    const times = items.map(i => i.publishedAt ?? now).filter(t => t > 0 && t < now + 300_000)
-    const min = Math.max(now - 90 * 86400_000, Math.min(now, ...times) - 32 * 86400_000)
-    const existing = this.db
-      .prepare(
+    // Unchanged feeds and exact link matches don't need to tokenize thousands
+    // of existing headlines. Build the index on the first unfamiliar link only.
+    let index: StoryIndex | undefined
+    const headlines = () => {
+      if (index) return index
+      index = new StoryIndex()
+      const times = items.map(i => i.publishedAt ?? now).filter(t => t > 0 && t < now + 300_000)
+      const min = Math.max(now - 90 * 86400_000, Math.min(now, ...times) - 32 * 86400_000)
+      const existing = this.db.prepare(
         `SELECT id,title,time FROM events WHERE time>=? OR id IN
-      (SELECT event FROM marks WHERE tracked IS NOT NULL) ORDER BY time DESC LIMIT 4000`,
+          (SELECT event FROM marks WHERE tracked IS NOT NULL) ORDER BY time DESC LIMIT 4000`,
       )
-      .all(min)
-    for (const e of existing) index.add(String(e.id), { title: String(e.title), time: Number(e.time) })
+      for (const e of existing.iterate(min))
+        index.add(String(e.id), { title: String(e.title), time: Number(e.time) })
+      return index
+    }
     const changed = new Set<string>(),
       newIds: string[] = []
-    let accepted = 0
+    let accepted = 0,
+      metadataChanged = false
     return this.transaction(() => {
       const previous = this.db.prepare('SELECT event,data FROM origins WHERE source=? AND canonical=?')
       const byExternal = this.db.prepare(
@@ -193,6 +256,12 @@ export class Library extends Storage {
       const updateEvent = this.db.prepare(
         'UPDATE events SET revision=revision+1,updated=?,digest=NULL,screen=NULL WHERE id=?',
       )
+      const updateHeadline = this.db.prepare('UPDATE events SET title=? WHERE id=? AND title=? RETURNING time')
+      const retitle = (id: string, previous: string, title: string) => {
+        if (previous === title) return
+        const row = updateHeadline.get(title, id, previous)
+        if (row) index?.add(id, { title, time: Number(row.time) })
+      }
       const insertProgress = this.db.prepare('INSERT OR IGNORE INTO progress VALUES(?,?,?,?,?,?)')
       const tracked = this.db.prepare('SELECT tracked FROM marks WHERE event=? AND tracked IS NOT NULL')
       const batch = [...items].sort((a, b) => (a.publishedAt ?? now) - (b.publishedAt ?? now))
@@ -248,13 +317,19 @@ export class Library extends Storage {
           // Preserve the first original link and discovery time even when campaign parameters rotate.
           const changedText = old.title !== title || old.excerpt !== origin.excerpt
           if (!changedText && old.translation) origin.translation = old.translation
-          if (!changedText && old.image === origin.image && old.publishedAt === origin.publishedAt) continue
+          if (
+            !changedText &&
+            old.image === origin.image &&
+            old.publishedAt === origin.publishedAt &&
+            old.language === origin.language
+          )
+            continue
           const id = String(prev.event)
           this.db.prepare('UPDATE origins SET data=? WHERE id=?').run(JSON.stringify(origin), old.id)
+          if (!changedText) metadataChanged = true
           if (changedText) {
             updateEvent.run(now, id)
-            if (old.title !== title)
-              this.db.prepare('UPDATE events SET title=? WHERE id=? AND title=?').run(title, id, old.title)
+            retitle(id, old.title, title)
             if (tracked.get(id)) {
               const revision = old.title !== title ? title : excerptChange(old.excerpt, origin.excerpt)
               if (revision) insertProgress.run(id, id, origin.id, now, revision, randomUUID())
@@ -269,18 +344,15 @@ export class Library extends Storage {
         }
         const migration = item.externalId ? byExternal.get(sourceId, externalId) : undefined
         const known = migration ?? byUrl.get(canonical)
-        const match = known ? { same: String(known.event), related: [] } : index.find({ title, time })
+        const match = known ? { same: String(known.event), related: [] } : headlines().find({ title, time })
         const id = match.same ?? randomUUID()
         if (!match.same) {
           insertEvent.run(id, title, time, now)
-          index.add(id, { title, time })
+          headlines().add(id, { title, time })
           newIds.push(id)
         } else {
           updateEvent.run(now, id)
-          if (migration) {
-            const previousTitle = decode<Origin>(migration.data).title
-            this.db.prepare('UPDATE events SET title=? WHERE id=? AND title=?').run(title, id, previousTitle)
-          }
+          if (migration) retitle(id, decode<Origin>(migration.data).title, title)
         }
         const older =
           match.same && tracked.get(id)
@@ -302,17 +374,52 @@ export class Library extends Storage {
           changed.add(parent)
         }
       }
-      return { added: newIds.length, accepted, changed: [...changed], newIds }
+      return {
+        added: newIds.length,
+        accepted,
+        changed: [...changed],
+        newIds,
+        ...(metadataChanged && { metadataChanged }),
+      }
     })
   }
   stories(query: Query = {}, now = Date.now()): Story[] {
+    return this.queryStories(query, now)
+  }
+  /** Background work has its own bounded time or ID range. The UI's first-page
+   * size must not decide which items are eligible for a brief or notification. */
+  candidates(now: number, since: number, until: number, ids?: string[]) {
+    if (ids && !ids.length) return []
+    return this.queryStories({ limit: -1 }, now, { since, until, ids })
+  }
+  private queryStories(
+    query: Query,
+    now: number,
+    scope?: { since: number; until: number; ids?: string[] },
+  ): Story[] {
     const mode = query.mode ?? 'home',
       parameters: SQLInputValue[] = []
     const where = [requireMark[mode]]
-    if (mode === 'home') where.push('m.dismissed IS NULL')
+    if (query.unreadOnly) where.push('m.read IS NULL')
+    if (query.after) {
+      // Use the server's last sort value, even if that event was just marked
+      // read or a search added another item at the other end of this list.
+      where.push(
+        `(${order[mode]},e.rowid) < (?,coalesce((SELECT rowid FROM events WHERE id=?),9223372036854775807))`,
+      )
+      parameters.push(query.after.sort, query.after.id)
+    }
+    if (scope) {
+      where.push('e.time BETWEEN ? AND ?')
+      parameters.push(scope.since, scope.until)
+      if (scope.ids) {
+        where.push('e.id IN (SELECT value FROM json_each(?))')
+        parameters.push(JSON.stringify(scope.ids))
+      }
+    }
     if (query.q?.trim()) {
       for (const word of query.q.trim().toLowerCase().split(/\s+/).slice(0, 10)) {
-        where.push(`(instr(lower(e.title),?) OR instr(lower(coalesce(e.digest,'')||' '||coalesce(e.screen,'')),?) OR EXISTS
+        where.push(`(instr(lower(e.title),?) OR instr(lower(${analysisText}),?) OR EXISTS
           (SELECT 1 FROM origins o WHERE o.event=e.id AND instr(lower(json_extract(o.data,'$.title')||' '||
           json_extract(o.data,'$.excerpt')||' '||json_extract(o.data,'$.sourceName')||' '||
           coalesce(json_extract(o.data,'$.translation.title'),'')||' '||coalesce(json_extract(o.data,'$.translation.excerpt'),'')),?)))`)
@@ -321,29 +428,63 @@ export class Library extends Storage {
     }
     const limit = query.limit ?? (mode === 'home' ? 500 : 200),
       offset = query.offset ?? 0
+    if (limit === 0) return []
     const topics = this.topics(),
       signals = this.prefs().learning ? this.signals() : []
+    const assess = prepareEvaluation(topics, signals, now)
+    const selected = topics.find(t => t.id === query.topicId && t.enabled)
+    if (query.topicId && !selected) return []
+    if (selected && mode === 'home' && !query.q?.trim()) {
+      // Keep only a single page of IDs. Both changes on this connection and commits
+      // by another connection invalidate it. Transactional reads never populate it.
+      const key = JSON.stringify([this.changeToken(), query])
+      const lookup = this.db.prepare(`${view} WHERE e.id=?`)
+      const read = (id: string) => ranked(lookup.get(id) as unknown as EventRow, topics, assess)
+      if (!this.db.isTransaction && this.topicPage?.key === key) return this.topicPage.ids.map(read)
+
+      // A cold topic may have only a few matches in years of reporting. Screen
+      // each origin with just this rule, then load all sources and apply global
+      // exclusions, analysis, feedback and ranking only to candidate events.
+      const match = matchesTopic(selected)
+      // SQLite CROSS JOIN keeps the indexed event timeline as the outer loop.
+      // Starting from origins would sort every excerpt before the first page.
+      const scan = this.db.prepare(`SELECT e.id,o.data,e.digest IS NOT NULL OR e.screen IS NOT NULL AS analyzed
+        FROM events e LEFT JOIN marks m ON m.event=e.id CROSS JOIN origins o ON o.event=e.id
+        WHERE ${where.join(' AND ')} ORDER BY e.time DESC, e.rowid DESC`)
+      const result: Story[] = []
+      let skipped = 0,
+        evaluated: string | undefined
+      for (const row of scan.iterate(...parameters)) {
+        if (row.id === evaluated || (!row.analyzed && !match(decode<Origin>(row.data)))) continue
+        evaluated = String(row.id)
+        const story = read(evaluated)
+        if (story.excluded || !story.topicIds.includes(selected.id) || skipped++ < offset) continue
+        result.push(story)
+        if (limit > 0 && result.length >= limit) break
+      }
+      if (!this.db.isTransaction && result.length <= 500) this.topicPage = { key, ids: result.map(s => s.id) }
+      return result
+    }
     const q = this.db.prepare(
       `${view} WHERE ${where.join(' AND ')} ORDER BY ${order[mode]} DESC, e.rowid DESC LIMIT ? OFFSET ?`,
     )
-    if (!query.topicId) {
+    const personal = mode === 'home' && topics.some(t => t.enabled)
+    if (!query.topicId && !personal) {
       const rows = q.all(...parameters, limit, offset) as unknown as EventRow[]
-      return rows.map(row => ranked(row, topics, signals, now))
+      return rows.map(row => ranked(row, topics, assess))
     }
-    const topic = topics.find(t => t.id === query.topicId && t.enabled)
-    if (!topic) return []
     const result: Story[] = []
     let skipped = 0
-    // Stream topic matches; pagination must not materialize the whole archive on the UI thread.
+    // Count matches after merging all origins. Unrelated hot posts remain searchable.
     for (const row of q.iterate(...parameters, -1, 0)) {
-      const event = row as unknown as EventRow
-      const match = ranked(event, [topic], [], now)
-      if (!match.topicIds.length) continue
-      const full = ranked(event, topics, signals, now)
+      const full = ranked(row as unknown as EventRow, topics, assess)
+      if (query.topicId && !full.topicIds.includes(query.topicId)) continue
       if (mode === 'home' && full.excluded) continue
+      if (personal && !full.topicIds.length && full.origins.every(o => o.kind === 'D' || o.kind === 'E'))
+        continue
       if (skipped++ < offset) continue
       result.push(full)
-      if (result.length >= limit) break
+      if (limit > 0 && result.length >= limit) break
     }
     return result
   }
@@ -352,7 +493,8 @@ export class Library extends Storage {
       .prepare(`${view} WHERE e.id=coalesce((SELECT target FROM aliases WHERE id=?),?)`)
       .get(id, id) as unknown as EventRow | undefined
     if (!row) return undefined
-    return ranked(row, this.topics(), this.prefs().learning ? this.signals() : [], now)
+    const topics = this.topics()
+    return ranked(row, topics, prepareEvaluation(topics, this.prefs().learning ? this.signals() : [], now))
   }
   origin(id: string): Origin | undefined {
     const row = this.db.prepare('SELECT data FROM origins WHERE id=?').get(id)
@@ -376,31 +518,70 @@ export class Library extends Storage {
       // local excerpts from this revision are eligible; keep prior editions intact.
       const issues = this.db
         .prepare(
-          `SELECT b.data FROM origins o JOIN events e ON e.id=o.event
+          `SELECT b.data,e.revision FROM origins o JOIN events e ON e.id=o.event
         JOIN briefs b ON b.time>=e.updated WHERE o.id=? AND instr(b.data,?)>0`,
         )
         .all(original.id, original.id)
       for (const row of issues) {
         const brief = decode<Brief>(row.data)
         const entry = brief.entries.find(e => e.originIds[0] === original.id)
-        if (
-          !entry ||
-          entry.model ||
-          entry.title !== original.title ||
-          entry.summary !== shortExcerpt(original.excerpt)
+        if (!entry) continue
+        const snapshot = this.get<{ time: number; revisions: Record<string, number> }>(
+          `briefRevisions:${brief.id}`,
         )
-          continue
-        entry.title = value.title
-        entry.summary = shortExcerpt(value.excerpt)
-        entry.model = value.model
-        entry.translated = true
-        this.saveBrief(brief)
+        // Older snapshots are safe to fill only if the event has never changed.
+        const revision = snapshot?.time === brief.createdAt ? snapshot.revisions[entry.id] : 1
+        if (revision === row.revision && translateEntry(entry, original, value)) super.saveBrief(brief)
       }
       return true
     })
   }
-  pendingTranslations(ids: string[], limit = 48): Origin[] {
+  /** Keep the older release's closed Brief schema readable. Record revision
+   * numbers alongside the snapshot, in the same transaction as the brief. */
+  override saveBrief(brief: Brief, candidates?: Story[]) {
+    const revision = this.db.prepare('SELECT revision FROM events WHERE id=?')
+    const revisions = Object.fromEntries(
+      brief.entries.map(entry => [
+        entry.id,
+        candidates
+          ? candidates.find(story => story.id === entry.id)?.revision
+          : revision.get(entry.id)?.revision,
+      ]),
+    )
+    this.transaction(() => {
+      super.saveBrief(brief)
+      this.set(`briefRevisions:${brief.id}`, { time: brief.createdAt, revisions })
+    })
+  }
+  /** A translation can finish while the brief's lead is being written. Never
+   * substitute text from a newer revision, even if the first sentence is unchanged. */
+  saveDraft(brief: Brief, candidates: Story[]) {
+    const current = this.db.prepare(`SELECT o.data FROM origins o JOIN events e ON o.event=e.id
+      WHERE e.id=? AND e.revision=? AND o.id=?`)
+    for (const entry of brief.entries) {
+      if (entry.model) continue
+      const draft = candidates.find(s => s.id === entry.id)
+      if (!draft) continue
+      const row = current.get(entry.id, draft.revision, entry.originIds[0])
+      if (!row) continue
+      const original = decode<Origin>(row.data)
+      if (original.translation) translateEntry(entry, original, original.translation)
+    }
+    this.saveBrief(brief, candidates)
+  }
+  async pendingTranslations(ids: string[], limit = 48, signal?: AbortSignal): Promise<Origin[]> {
+    if (limit <= 0) return []
     const origins: Origin[] = []
+    const later: Origin[] = []
+    const topics = this.topics().filter(t => t.enabled)
+    // Estimate priority from the original only. A restricted post still needs an
+    // actual saved translation before it can enter the reader's topic.
+    const postTopics = topics.map(t =>
+      t.includeTranslatedPosts && chineseOnly(t.languages) ? { ...t, languages: [] } : t,
+    )
+    const now = Date.now()
+    const postRating = prepareEvaluation(postTopics, [], now)
+    const newsRating = prepareEvaluation(topics, [], now)
     const seen = new Set<string>()
     const enabled = new Set(
       this.sources()
@@ -411,28 +592,57 @@ export class Library extends Storage {
       const item = decode<Origin>(value)
       if (seen.has(item.id) || !enabled.has(item.sourceId) || item.translation || !isForeign(item)) return
       seen.add(item.id)
-      origins.push(item)
+      const assess = item.kind === 'D' || item.kind === 'E' ? postRating : newsRating
+      if (!topics.length || assess(item).topicIds.length) origins.push(item)
+      else if (later.length < limit) later.push(item)
     }
     const changed = this.db.prepare(`SELECT data FROM origins o LEFT JOIN marks m ON m.event=o.event
       WHERE o.event=? AND m.dismissed IS NULL AND json_extract(data,'$.translation') IS NULL`)
+    let scanned = 0
     for (const id of ids.toReversed()) {
       for (const row of changed.iterate(id)) {
         consider(row.data)
         if (origins.length >= limit) return origins
       }
+      if (++scanned % 256 === 0) await yieldToReader(undefined, { signal })
     }
-    const rows = this.db
+    // Sort only the small set of saved/tracked IDs. The rest follows the existing
+    // time index in short pages, with no live SQLite iterator across an await.
+    const marked = this.db
       .prepare(
-        `SELECT o.data FROM origins o JOIN events e ON e.id=o.event LEFT JOIN marks m ON m.event=e.id
-      WHERE m.dismissed IS NULL AND json_extract(o.data,'$.translation') IS NULL
-      ORDER BY m.saved DESC, m.tracked DESC, e.time DESC LIMIT 2500`,
+        `SELECT m.event FROM marks m CROSS JOIN events e ON e.id=m.event
+      WHERE m.dismissed IS NULL AND (m.saved IS NOT NULL OR m.tracked IS NOT NULL)
+      ORDER BY m.saved DESC, m.tracked DESC, e.time DESC, e.rowid DESC`,
       )
-      .iterate()
-    for (const row of rows) {
-      consider(row.data)
-      if (origins.length >= limit) break
+      .all()
+    const enough = () => origins.length >= limit || seen.size >= Math.max(limit, 2500)
+    for (const mark of marked) {
+      for (const row of changed.iterate(String(mark.event))) consider(row.data)
+      if (enough()) break
+      if (++scanned % 256 === 0) await yieldToReader(undefined, { signal })
     }
-    return origins
+    const page = this.db.prepare(`WITH page AS MATERIALIZED (
+      SELECT id,time,rowid AS seq FROM events WHERE (time,rowid)<(?,?)
+      ORDER BY time DESC,rowid DESC LIMIT 256)
+      SELECT p.time,p.seq,CASE WHEN m.dismissed IS NULL AND m.saved IS NULL AND m.tracked IS NULL THEN o.data END AS data
+      FROM page p LEFT JOIN marks m ON m.event=p.id CROSS JOIN origins o ON o.event=p.id
+      ORDER BY p.time DESC,p.seq DESC,o.rowid DESC`)
+    let time = Number.MAX_SAFE_INTEGER,
+      seq = Number.MAX_SAFE_INTEGER
+    while (!enough()) {
+      signal?.throwIfAborted()
+      const rows = page.all(time, seq)
+      for (const row of rows) {
+        if (row.data) consider(row.data)
+        if (enough()) break
+      }
+      const last = rows.at(-1)
+      if (!last || rows.length < 256 || enough()) break
+      time = Number(last.time)
+      seq = Number(last.seq)
+      await yieldToReader(undefined, { signal })
+    }
+    return origins.concat(later.slice(0, limit - origins.length))
   }
   act(id: string, action: Action, active: boolean, now = Date.now()) {
     const column = columns[action]
@@ -482,8 +692,9 @@ export class Library extends Storage {
         .run(JSON.stringify(digest), id, revision).changes,
     )
   }
-  saveScreen(id: string, screen: Screen, revision?: number) {
+  saveScreen(id: string, screen: Screen, revision?: number, screenedTopics: Topic[] = []) {
     const { importance, relevance, category, snippet } = screen
+    const offTopic = screenedTopics.filter(t => t.enabled && screen.offTopic?.includes(t.id)).map(ruleVersion)
     if (
       snippet &&
       (!snippet.summary.refs.length ||
@@ -495,7 +706,8 @@ export class Library extends Storage {
     return Boolean(
       this.db
         .prepare('UPDATE events SET screen=? WHERE id=? AND revision=coalesce(?,revision)')
-        .run(JSON.stringify({ importance, relevance, category, snippet }), id, revision ?? null).changes,
+        .run(JSON.stringify({ importance, relevance, category, snippet, offTopic }), id, revision ?? null)
+        .changes,
     )
   }
   /** Accept a model's duplicate suggestion only with a shared named entity and no edition conflict.
@@ -526,7 +738,11 @@ export class Library extends Storage {
       this.db.prepare('DELETE FROM feedback WHERE event=?').run(a.id)
       this.db.prepare('DELETE FROM events WHERE id=?').run(a.id)
       this.db.prepare('INSERT INTO aliases VALUES (?,?)').run(a.id, b.id)
-      this.db.prepare('UPDATE events SET updated=?,revision=revision+1,digest=NULL WHERE id=?').run(now, b.id)
+      this.db
+        .prepare(
+          "UPDATE events SET updated=?,revision=revision+1,digest=NULL,screen=json_remove(screen,'$.offTopic') WHERE id=?",
+        )
+        .run(now, b.id)
       return true
     })
   }

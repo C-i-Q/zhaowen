@@ -109,6 +109,23 @@ test('本地速览清理电头与冗余引导，不把 Dec. 和人名首字母�
   )
 })
 
+test('本地标题和首句相同则用第二句补充信息；仅有标题时不重复，保留数字差异', async () => {
+  const { buildBrief } = await import('../src/shared/edition.ts')
+  const story = event(0, 83)
+  story.title = story.origins[0].title = '观测站新增 12 台望远镜'
+  const summary = (excerpt: string) => {
+    story.excerpt = story.origins[0].excerpt = excerpt
+    return buildBrief([story], now, 'morning', now - 86400_000)!.entries[0].summary
+  }
+  assert.equal(
+    summary('新华社快讯：观测站新增12台望远镜。首批设备已完成调试。说明三。'),
+    '首批设备已完成调试。',
+  )
+  assert.equal(summary('IT之家 1 月 2 日消息，观测站新增 12 台望远镜！'), '')
+  assert.equal(summary('观测站新增 13 台望远镜。后续还有说明。'), '观测站新增 13 台望远镜。')
+  assert.equal(summary('点击查看原文>'), '')
+})
+
 test('上次访问后发现的历史资料不能被计入最新发布，首页简报导语选有出处的中文标题', async () => {
   const e = await import('../src/shared/edition.ts')
   assert.ok('briefHeadline' in e, '简报导语未按语言和语义完整度选择')

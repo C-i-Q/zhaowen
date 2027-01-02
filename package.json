@@ -1,7 +1,7 @@
 {
   "name": "zhaowen",
   "productName": "朝闻",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "朝闻 · 本机运行的个人资讯阅读器",
   "author": "Zhaowen",
   "repository": "github:C-i-Q/zhaowen",
@@ -26,6 +26,7 @@
     "start": "npm run build && electron .",
     "test:desktop": "node tests/desktop/run.mjs",
     "test:live": "node tests/desktop/reading.mjs --live",
+    "test:community": "node tests/desktop/community-live.mjs",
     "test:catalog": "node tests/desktop/catalog.mjs",
     "test:sources": "node tests/desktop/sources.mjs",
     "test:windows": "node tests/desktop/windows.mjs",

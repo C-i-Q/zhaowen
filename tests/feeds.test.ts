@@ -11,6 +11,24 @@ async function feeds() {
   return import('../src/main/feeds.ts')
 }
 
+test('订阅把查看原文按钮当作摘要时优先使用实际内容，仅有跳转文案则保留标题', async () => {
+  const { parseFeed } = await feeds()
+  const rows = parseFeed(
+    `<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>站点</title>
+      <item><title>应用测试</title><link>https://example.org/1</link>
+      <description><![CDATA[<a href="https://example.org/1">点击查看原文&gt;</a>]]></description>
+      <content:encoded><![CDATA[<p>这一段包含测试结论。</p>]]></content:encoded></item>
+      <item><title>行业报道</title><link>https://example.org/2</link><description>点击查看原文&gt;</description></item>
+      <item><title>原文对照</title><link>https://example.org/3</link><description>点击查看原文后可比对两份报告。</description></item>
+    </channel></rss>`,
+    base,
+  )
+  assert.deepEqual(
+    rows.map(r => r.excerpt),
+    ['这一段包含测试结论。', '', '点击查看原文后可比对两份报告。'],
+  )
+})
+
 test('GitHub 项目发布使用该仓库公开发布页和实际发布时间，排除草稿、重复和其他项目', async () => {
   const { parseFeed } = await feeds()
   const source = 'https://api.github.com/repos/example/alpha/releases?per_page=20'
@@ -543,7 +561,8 @@ test('公开目录有 A–F 各类可选入口和中外默认来源，不提供�
   assert.equal(new Set(catalog.map(source => source.id)).size, catalog.length)
   assert.equal(new Set(catalog.map(source => source.url)).size, catalog.length)
   const enabled = catalog.filter(source => source.enabled)
-  assert.ok(enabled.length >= 3 && enabled.length <= 5)
+  assert.equal(enabled.filter(s => s.kind !== 'D' && s.kind !== 'E').length, 5)
+  assert.ok(catalog.filter(s => s.kind === 'D' || s.kind === 'E').every(s => s.enabled))
   assert.ok(enabled.some(source => source.kind === 'B'))
   assert.ok(enabled.some(source => source.kind === 'C'))
   for (const { name, url, description } of catalog) {

@@ -12,6 +12,7 @@ import {
 import type { PanelProps } from './panel-types.ts'
 import type { Output } from '../shared/contract.ts'
 import { kinds } from '../shared/types.ts'
+import { chineseOnly } from '../shared/interest.ts'
 import type { Inspection, Kind, Platform, Rule, Source, SourceStatus, Topic } from '../shared/types.ts'
 import './subscriptions.css'
 
@@ -69,14 +70,16 @@ type TopicDraft = Pick<Rule, 'name' | 'prompt' | 'sourceIds'> &
   Record<ListField, string> & {
     intervalMinutes: string
     enabled: boolean
+    includeTranslatedPosts: boolean
   }
 
-function topicDraft(rule: Rule, enabled: boolean): TopicDraft {
+function topicDraft(rule: Rule & Pick<Topic, 'includeTranslatedPosts'>, enabled: boolean): TopicDraft {
   return {
     name: rule.name,
     prompt: rule.prompt,
     sourceIds: rule.sourceIds,
     enabled,
+    includeTranslatedPosts: Boolean(rule.includeTranslatedPosts),
     intervalMinutes: String(rule.intervalMinutes),
     include: rule.include.join('、'),
     exclude: rule.exclude.join('、'),
@@ -140,6 +143,12 @@ function TopicEditor({
   const promptInput = useRef<HTMLTextAreaElement>(null)
   const focusRules = useRef(false)
   const missingSources = draft.sourceIds.filter(id => !sources.some(source => source.id === id))
+  const canIncludeTranslations = chineseOnly(
+    draft.languages
+      .split(/[、，,；;\r\n]+/u)
+      .map(s => s.trim())
+      .filter(Boolean),
+  )
 
   useEffect(() => {
     if (editor.topic) nameInput.current?.focus()
@@ -196,9 +205,14 @@ function TopicEditor({
       ) as Pick<Rule, ListField>
       await onSave({
         ...lists,
+        manualIncludes: lists.include.filter(
+          term =>
+            !reference?.include.includes(term) || (!parsed && editor.topic?.manualIncludes?.includes(term)),
+        ),
         name,
         prompt: draft.prompt.trim(),
         sourceIds: draft.sourceIds,
+        includeTranslatedPosts: canIncludeTranslations && draft.includeTranslatedPosts,
         intervalMinutes: Number(draft.intervalMinutes),
         enabled: draft.enabled,
         id: editor.topic?.id,
@@ -265,7 +279,7 @@ function TopicEditor({
         {showRules && (
           <div className="sub-rule">
             <h3>确认订阅规则</h3>
-            <p className="hint">每项可用顿号或逗号分隔。留空即不限制该项。</p>
+            <p className="hint">每项可用顿号或逗号分隔。报道语言按原稿判断，留空可同时收录中文和外文。</p>
             <div className="sub-grid">
               <label className="field">
                 主题名称
@@ -300,11 +314,21 @@ function TopicEditor({
                 </label>
               ))}
             </div>
+            {canIncludeTranslations && (
+              <label className="sub-check">
+                <input
+                  type="checkbox"
+                  checked={draft.includeTranslatedPosts}
+                  onChange={event => change('includeTranslatedPosts', event.target.checked)}
+                />
+                同时收录已有中文译文的外文社区帖
+              </label>
+            )}
             <details className="sub-select-sources">
               <summary>
                 来源范围：{draft.sourceIds.length ? `已选 ${draft.sourceIds.length} 个来源` : '所有来源'}
               </summary>
-              <p className="hint">勾选后只匹配选中的来源。取消全部勾选即可恢复所有来源。</p>
+              <p className="hint">默认从新闻和社区中一起筛选。勾选后只匹配选中的来源，取消全部勾选可恢复。</p>
               {sources.length === 0 && missingSources.length === 0 && (
                 <p className="hint">当前没有可选来源。</p>
               )}
@@ -985,7 +1009,7 @@ function SourceManager({ state, topicId, refresh, jump }: PanelProps) {
             {restricted && (
               <div className="sub-platforms">
                 <p className="hint">
-                  以下平台通过配置好的搜索服务检索公开索引，不直接连接平台 API，也不读取登录后内容。
+                  社区帖子会按主题出现在关注领域，来源默认开启。「按站点搜索」只查公开索引。
                 </p>
                 {platformError ? (
                   <p className="hint" role="alert">

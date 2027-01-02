@@ -39,6 +39,9 @@ export async function runWindows(executablePath) {
       assert.equal(layout.visible, true)
       assert.match(layout.artwork, /dawn\.svg/)
       assert.ok(layout.width > 260)
+      assert.ok(await first.locator('.story-date').isVisible(), '窄窗口仍需显示报道时间')
+      const meta = await first.locator('.meta-row').evaluate(el => el.scrollWidth - el.clientWidth)
+      assert.ok(meta <= 1, '报道时间不挤出来源栏')
       const name = `${width}-${height}-${scale}`
       await win.screenshot({ path: join(root, 'home-' + name + '.png') })
       await first.click()

@@ -6,9 +6,17 @@ import { execFileSync } from 'node:child_process'
 import { listPackage, extractFile } from '@electron/asar'
 import { stableVersion } from '../../src/shared/release.ts'
 import { runReading } from './reading.mjs'
+import { runSearchReturn } from './search-return.mjs'
+import { runSavedPagination } from './saved-pagination.mjs'
+import { runTrackedSearch } from './tracked-search.mjs'
+import { runBatchRefresh } from './batch-refresh.mjs'
+import { runUnread } from './unread.mjs'
 import { runUpdates, runUpdateBadge } from './updates.mjs'
 import { runTranslation, runBilingualDigest } from './translation.mjs'
 import { runModelContract } from './curate.mjs'
+import { runTopic } from './topic.mjs'
+import { runCommunity } from './community.mjs'
+import { runCommunityTranslation } from './community-translation.mjs'
 
 const release = resolve('release')
 assert.ok(existsSync(release), '发行目录尚未创建')
@@ -61,12 +69,22 @@ try {
     )
   }
   await runReading({ executablePath: join(out, '朝闻.exe'), label: 'portable' })
+  await runSearchReturn(join(out, '朝闻.exe'))
+  await runSavedPagination(join(out, '朝闻.exe'))
+  await runTrackedSearch(join(out, '朝闻.exe'))
+  await runBatchRefresh(join(out, '朝闻.exe'))
+  await runUnread(join(out, '朝闻.exe'))
   await runUpdates(join(out, '朝闻.exe'))
   await runUpdateBadge(join(out, '朝闻.exe'))
   await runTranslation(join(out, '朝闻.exe'))
   await runTranslation(join(out, '朝闻.exe'), true, 'article')
   await runBilingualDigest(join(out, '朝闻.exe'))
   await runModelContract(join(out, '朝闻.exe'))
+  await runTopic(join(out, '朝闻.exe'))
+  await runCommunity(join(out, '朝闻.exe'))
+  await runCommunityTranslation(join(out, '朝闻.exe'))
+  await runCommunity(join(installed, '朝闻.exe'))
+  await runUnread(join(installed, '朝闻.exe'))
   await runReading({ executablePath: join(installed, '朝闻.exe'), label: 'nsis-content' })
 } finally {
   rmSync(out, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 })

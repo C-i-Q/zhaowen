@@ -1,5 +1,6 @@
 import { XMLValidator } from 'fast-xml-parser'
 import { ElementType, parseDocument } from 'htmlparser2'
+import { inferLanguage } from '../shared/language.ts'
 
 export type FeedItem = {
   title: string
@@ -199,7 +200,7 @@ function picture(
   return url.href
 }
 
-function visible(nodes: Node[], base: string): { text: string; image?: string } {
+function visible(nodes: Node[], base: string, omitCode = false): { text: string; image?: string } {
   const parts: string[] = []
   let image: string | undefined
   const stack: Array<Node | null> = nodes.slice().reverse()
@@ -211,6 +212,7 @@ function visible(nodes: Node[], base: string): { text: string; image?: string } 
       for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i])
     } else if (node && isElement(node)) {
       const name = localName(node).toLowerCase()
+      if (omitCode && (name === 'pre' || name === 'code')) continue
       if (hiddenTags.has(name) || isHidden(node.attribs)) continue
       if (blockTags.has(name)) {
         parts.push(' ')
@@ -225,6 +227,10 @@ function visible(nodes: Node[], base: string): { text: string; image?: string } 
 
 function fromHtml(value: string, base: string): { text: string; image?: string } {
   return visible(parseDocument(value).children, base)
+}
+
+export function htmlText(value: unknown, limit = 1500): string {
+  return typeof value === 'string' ? cleanText(fromHtml(value, 'https://example.org/').text, limit) : ''
 }
 
 function readText(element: Element | undefined, base: string): string {
@@ -302,6 +308,18 @@ function publishedDate(value: string): number | undefined {
   const weekdays = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
   if (weekday && weekday !== weekdays[calendar.getUTCDay()]) return undefined
   return date
+}
+
+function feedExcerpt(...texts: string[]) {
+  for (const raw of texts) {
+    const text = raw.trim()
+    if (
+      text &&
+      !/^(?:(?:点击)?(?:查看|阅读)(?:原文|全文)|read more|continue reading)\s*[>›»→…\.]*$/iu.test(text)
+    )
+      return text
+  }
+  return ''
 }
 
 function makeItem(url: URL | undefined, data: Omit<FeedItem, 'url'>): FeedItem | undefined {
@@ -384,7 +402,7 @@ function rssItem(
   return makeItem(url, {
     title,
     externalId: id,
-    excerpt: summary.text.trim() || content.text,
+    excerpt: feedExcerpt(summary.text, content.text),
     publishedAt: date,
     language: inheritedAttribute(entry, 'xml:lang') || channelLanguage,
     author: readText(xmlChild(entry, 'creator', dcNamespace, dcTermsNamespace) ?? field('author'), base),
@@ -418,7 +436,7 @@ function atomItem(
   return makeItem(url, {
     title: readContent(field('title'), base, false).text,
     externalId: readText(field('id'), base),
-    excerpt: summary.text.trim() || content.text,
+    excerpt: feedExcerpt(summary.text, content.text),
     publishedAt: publishedDate(readText(field('published'), base)),
     language: inheritedAttribute(entry, 'xml:lang'),
     author,
@@ -633,6 +651,23 @@ function githubReleases(rows: unknown[], project: string): FeedItem[] {
   })
 }
 
+function hnLanguage(title: string, excerpt: string, story: Node[], base: string) {
+  const language = inferLanguage(title)
+  if (language !== 'zh') return language ?? inferLanguage(excerpt)
+
+  // A short parenthetical alias is weaker evidence than the rest of the title.
+  const withoutAlias = title.normalize('NFKC').replace(/(?<=[a-z\d])\s*\(\p{Script=Han}{2,8}\)/giu, ' ')
+  if (/\p{Script=Han}/u.test(withoutAlias) || (withoutAlias.match(/[a-z]{2,}/gi)?.length ?? 0) < 2)
+    return language
+
+  // Require English prose rather than treating code or a product name as an English body.
+  const lead = visible(story, base, true).text.slice(0, maxExcerptLength)
+  const proseWords = lead.match(/\b(?:the|this|that|and|with|from|for|of|is|are|was|were)\b/gi)
+  if ((proseWords?.length ?? 0) >= 2 && !/\p{Script=Han}/u.test(lead) && inferLanguage(lead) === 'en')
+    return 'en'
+  return language
+}
+
 function parseJsonFeed(text: string, base: URL): FeedItem[] {
   let parsed: unknown
   try {
@@ -659,7 +694,7 @@ function parseJsonFeed(text: string, base: URL): FeedItem[] {
       return makeItem(url, {
         title: asString(item.title),
         externalId: asString(item.id),
-        excerpt: asString(item.summary) || asString(item.content_text) || html.text,
+        excerpt: feedExcerpt(asString(item.summary), asString(item.content_text), html.text),
         publishedAt: publishedDate(asString(item.date_published)),
         language: asString(item.language) || asString(feed.language),
         author: jsonAuthor(item) || jsonAuthor(feed),
@@ -695,7 +730,8 @@ function parseJsonFeed(text: string, base: URL): FeedItem[] {
       const title = asString(item?.title)
       if (!item || !/^\d+$/.test(id) || !title) return undefined
       const url = httpUrl(asString(item.url)) ?? new URL(`https://news.ycombinator.com/item?id=${id}`)
-      const story = fromHtml(asString(item.story_text), url.href)
+      const storyNodes = parseDocument(asString(item.story_text)).children
+      const story = visible(storyNodes, url.href)
       const timestamp =
         typeof item.created_at_i === 'number' &&
         Number.isSafeInteger(item.created_at_i) &&
@@ -708,7 +744,7 @@ function parseJsonFeed(text: string, base: URL): FeedItem[] {
         externalId: id,
         excerpt: story.text,
         author: asString(item.author),
-        language: 'en',
+        language: hnLanguage(title, story.text, storyNodes, url.href),
         publishedAt: publishedDate(asString(item.created_at)) ?? timestamp,
         image: story.image,
       })

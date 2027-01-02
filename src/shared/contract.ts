@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { State, Story, Topic, Rule, Runtime, Brief, FocusTarget } from './types.ts'
+import type { State, Story, Topic, Rule, Runtime, Brief, FocusTarget, Discussion } from './types.ts'
 import type { UpdateState } from './release.ts'
 
 const object = z.strictObject
@@ -30,7 +30,12 @@ const rule = object({
   sourceIds: z.array(id).max(200),
   intervalMinutes: frequency,
 }) satisfies z.ZodType<Rule>
-const topic = rule.extend({ enabled: bool, id }) satisfies z.ZodType<Topic>
+const topic = rule.extend({
+  enabled: bool,
+  id,
+  includeTranslatedPosts: bool.optional(),
+  manualIncludes: words.optional(),
+}) satisfies z.ZodType<Topic>
 const kind = z.enum(['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'])
 const status = z.enum([
   'ready',
@@ -88,6 +93,7 @@ const preferences = object({
   intervalMinutes: frequency,
   toTray: bool,
   autoRefresh: bool,
+  publicProxy: z.enum(['direct', 'fallback', 'system']),
   morning: time,
   evening: time,
   eveningEnabled: bool,
@@ -103,6 +109,7 @@ const preferences = object({
   fast: provider,
   search,
   analyzeLimit: whole.max(12),
+  ecnuQuick: bool,
   autoTranslate: bool,
 })
 const claim = object({ text: str, refs: z.array(id).min(1) })
@@ -171,9 +178,20 @@ const query = object({
   mode: z.enum(['home', 'saved', 'history', 'tracked', 'search', 'dismissed']).optional(),
   q: str.max(300).optional(),
   topicId: id.optional(),
+  unreadOnly: bool.optional(),
+  after: object({ id, sort: whole }).optional(),
   offset: whole.max(10_000_000).optional(),
   limit: whole.min(1).max(500).optional(),
 })
+const post = object({ author: str.min(1).max(80), text: str.min(1).max(1500) })
+const discussion = object({
+  platform: str.min(1).max(100),
+  status: z.enum(['ready', 'external', 'offline', 'disabled', 'limited', 'denied', 'failed']),
+  comments: z.array(post.extend({ time: optionalTime })).max(10),
+  post: post.optional(),
+  fetchedAt: optionalTime,
+  message: str.max(240).optional(),
+}) satisfies z.ZodType<Discussion>
 const keyStatus = z.enum(['encrypted', 'memory', 'missing', 'unavailable'])
 const service = z.enum(['ai', 'fast', 'search'])
 const report = object({
@@ -194,6 +212,8 @@ export const runtime = object({
   report: report.optional(),
   lastSuccess: optionalTime,
   offline: bool,
+  collected: bool.optional(),
+  translatedIds: z.array(originalId).min(1).max(6).optional(),
 }) satisfies z.ZodType<Runtime>
 const brief = object({
   id,
@@ -324,6 +344,15 @@ export const methods = {
   refresh: [id.optional(), report.optional()],
   cancelRefresh: [nothing, nothing],
   openOriginal: [originalId, nothing],
+  discussion: [originalId, discussion],
+  translateDiscussion: [
+    originalId,
+    object({
+      translations: z.array(object({ original: str.min(1).max(1500), text: str.min(1).max(6000) })).max(11),
+      message: str.max(240).optional(),
+    }),
+  ],
+  openDiscussion: [originalId, nothing],
   image: [
     originalId,
     str
@@ -357,6 +386,7 @@ export const methods = {
   makeBrief: [z.enum(['morning', 'evening']), brief.optional()],
   updateState: [nothing, updateState],
   checkUpdate: [nothing, updateState],
+  openReleases: [nothing, nothing],
   setUpdates: [object({ repository: str.trim().max(200), automatic: bool, trust: bool }), updateState],
   installUpdate: [version, nothing],
   cancelUpdate: [nothing, nothing],

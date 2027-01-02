@@ -1,3 +1,5 @@
+import { aiField, aiFocus, codingTool, codingTopic, isBroadAI, separateInterests } from './ai-topic.ts'
+
 export type Rule = {
   name: string
   prompt: string
@@ -10,18 +12,26 @@ export type Rule = {
   intervalMinutes: number
 }
 
-export type Topic = Rule & { id: string; enabled: boolean }
+export type Topic = Rule & {
+  id: string
+  enabled: boolean
+  includeTranslatedPosts?: boolean
+  manualIncludes?: string[]
+}
 export type Signal = { key: string; weight: number }
 
 export type Candidate = {
   title: string
   excerpt: string
+  url?: string
   sourceId: string
   sourceName: string
   kind: string
   publishedAt?: number
   discoveredAt: number
   language?: string
+  translation?: { title: string; excerpt: string }
+  analysis?: { title: string; excerpt: string }
 }
 
 const EVENTS = {
@@ -81,6 +91,9 @@ const LANGUAGE_NAMES: Record<string, string> = {
   arabic: 'ar',
   葡萄牙语: 'pt',
   portuguese: 'pt',
+  意大利语: 'it',
+  意大利文: 'it',
+  italian: 'it',
 }
 const knownLanguageCodes = new Set(Object.values(LANGUAGE_NAMES))
 
@@ -125,6 +138,14 @@ function languageCode(value: string): string | undefined {
   if (Object.hasOwn(LANGUAGE_NAMES, lower)) return LANGUAGE_NAMES[lower]
   const match = /^([a-z]{2})(?:[-_][a-z\d]{2,8})*$/i.exec(lower)
   return match?.[1]
+}
+
+export function allowsLanguage(rule: Rule, language: string) {
+  return !rule.languages.length || rule.languages.some(value => languageCode(value) === language)
+}
+
+export function chineseOnly(languages: string[]) {
+  return languages.length > 0 && languages.every(value => languageCode(value) === 'zh')
 }
 
 function trimValue(value: string): string {
@@ -234,7 +255,7 @@ function addRuleValues(rule: Rule, field: RuleList, text: string): void {
   for (const entity of [...entities, ...(eventSuffix ? suffix : [])]) {
     const event = eventNames.get(fold(entity))
     if (event) rule.eventTypes.push(event)
-    else rule.include.push(entity)
+    else rule.include.push(aiField(entity) ?? entity)
   }
 }
 
@@ -344,7 +365,10 @@ function isNonHanWord(character: string): boolean {
 }
 
 function contains(text: string, term: string, caseSensitive = false): boolean {
-  const word = caseSensitive ? normalize(term) : fold(term)
+  return containsWord(text, caseSensitive ? normalize(term) : fold(term))
+}
+
+function containsWord(text: string, word: string): boolean {
   if (!word) return false
   const first = word[0] ?? ''
   const last = word[word.length - 1] ?? ''
@@ -363,6 +387,18 @@ function includesEntity(text: string, entity: string): boolean {
   const match = /^(.*?)\s*\(([\p{L}\p{N}]{2,})\)$/u.exec(entity)
   if (!match) return contains(text, entity)
   return contains(text, match[1] ?? '') || contains(text, match[2] ?? '')
+}
+
+const giveaway = /抽奖|评论送|转发送|附赠|赠品|奖品|\bgiveaway\b/iu
+
+function withoutPrizes(text: string) {
+  // Remove the prize from each language separately; keep the substantive title before it.
+  const marker = giveaway.exec(text)
+  if (!marker) return text
+  const prefix = text.slice(0, marker.index)
+  if (marker[0].toLowerCase() !== 'giveaway') return prefix
+  const boundary = [...prefix.matchAll(/\b(?:with|and|plus)\b|[,;:.!?]/giu)].at(-1)
+  return prefix.slice(0, boundary?.index ?? 0)
 }
 
 function matchesRegion(text: string, casePreserved: string, term: string): boolean {
@@ -464,30 +500,45 @@ function signalValues(signals: Signal[]): Map<string, Signal> {
   return valid
 }
 
-export function evaluate(
+function prepareTopic(topic: Topic) {
+  const broad = isBroadAI(topic)
+  const coding = codingTopic(topic)
+  const terms = broad
+    ? separateInterests(topic)
+    : coding
+      ? topic.include.filter(term => !aiField(term) && term !== '编程工具')
+      : topic.include
+  return { topic, broad, coding, terms }
+}
+
+/** The same subscription rules govern list membership and the explanations in the reader. */
+function matchTopics(
   item: Candidate,
-  topics: Topic[],
-  signals: Signal[],
-  now: number,
-): {
-  topicIds: string[]
-  score: number
-  excluded: boolean
-  reasons: string[]
-} {
-  const originalTitle = normalize(item.title)
-  const originalExcerpt = normalize(item.excerpt)
+  rules: ReturnType<typeof prepareTopic>[],
+  offTopic?: ReadonlySet<string>,
+) {
+  const combine = (key: 'title' | 'excerpt', filterPrizes = false) =>
+    normalize(
+      [item[key], item.translation?.[key], filterPrizes ? undefined : item.analysis?.[key]]
+        .filter((value): value is string => Boolean(value))
+        .map(value => (filterPrizes ? withoutPrizes(value) : value))
+        .join(' / '),
+    )
+  const originalTitle = combine('title')
+  const originalExcerpt = combine('excerpt')
   const casePreserved = `${originalTitle} \n ${originalExcerpt}`
   const title = originalTitle.toLowerCase()
   const excerpt = originalExcerpt.toLowerCase()
   const text = `${title} \n ${excerpt}`
-  const enabled = topics.filter(topic => topic.enabled)
-  for (const topic of enabled) {
+  const post = item.kind === 'D' || item.kind === 'E'
+  const hasPrize = post && giveaway.test(text)
+  for (const { topic } of rules) {
     const excludedTerm = topic.exclude.find(term => contains(text, term))
     if (excludedTerm)
       return {
         topicIds: [],
-        score: 0,
+        text,
+        strongestMatch: 0,
         excluded: true,
         reasons: [`命中「${topic.name || topic.id}」的排除词：${excludedTerm}`],
       }
@@ -497,69 +548,111 @@ export function evaluate(
   const reasons: string[] = []
   const itemLanguage = languageCode(item.language ?? '')
   let strongestMatch = 0
-  for (const topic of enabled) {
+  for (const { topic, broad, coding, terms } of rules) {
     if (topic.sourceIds.length && !topic.sourceIds.includes(item.sourceId)) continue
-    if (
-      topic.languages.length &&
-      (!itemLanguage || !topic.languages.some(value => languageCode(value) === itemLanguage))
-    )
-      continue
+    const translatedPost =
+      topic.includeTranslatedPosts && post && item.translation && chineseOnly(topic.languages)
+    if (!allowsLanguage(topic, itemLanguage ?? '') && !translatedPost) continue
     if (topic.regions.length && !topic.regions.some(region => matchesRegion(text, casePreserved, region)))
       continue
     const event = topic.eventTypes.find(type => matchesEvent(text, type))
     if (topic.eventTypes.length && !event) continue
-    const titleHit = topic.include.find(term => includesEntity(title, term))
-    const excerptHit = titleHit ? undefined : topic.include.find(term => includesEntity(excerpt, term))
-    if (topic.include.length && !titleHit && !excerptHit) continue
+    const filterPrizes = hasPrize && ![...topic.include, ...topic.eventTypes].some(term => giveaway.test(term))
+    // A prize mentioned in the headline is often repeated throughout the offer.
+    const headlineOnly = filterPrizes && giveaway.test(originalTitle)
+    const field = (key: 'title' | 'excerpt') => normalize(filterPrizes ? withoutPrizes(item[key]) : item[key])
+    // Generated summaries may promote a passing mention into a headline. Use the
+    // actual headline/lead for this decision; retain translated text for other rules.
+    const focus = broad ? aiFocus(field('title'), headlineOnly ? '' : field('excerpt'), item) : undefined
+    const match = (text: string) =>
+      (coding ? codingTool(text) : undefined) ?? terms.find(term => includesEntity(text, term))
+    const titleHit = match(filterPrizes ? combine('title', true).toLowerCase() : title)
+    const excerptHit =
+      titleHit || headlineOnly
+        ? undefined
+        : match(filterPrizes ? combine('excerpt', true).toLowerCase() : excerpt)
+    if ((broad || topic.include.length) && !focus && !titleHit && !excerptHit) continue
+    if (offTopic?.has(topic.id)) {
+      reasons.push(`AI 初筛：报道主旨与「${topic.name}」关联较弱`)
+      continue
+    }
 
     topicIds.push(topic.id)
     const name = `「${topic.name || topic.id}」`
-    if (titleHit) reasons.push(`${name}标题命中：${titleHit}`)
+    if (focus) reasons.push(`${name}${focus.location}主旨：${focus.term}`)
+    else if (titleHit) reasons.push(`${name}标题命中：${titleHit}`)
     else if (excerptHit) reasons.push(`${name}摘要命中：${excerptHit}`)
     else reasons.push(`${name}符合订阅范围`)
     if (event) reasons.push(`${name}事件类型命中：${event}`)
-    const entityPoints = titleHit ? 35 : excerptHit ? 29 : 12
+    const entityPoints = titleHit || focus?.location === '标题' ? 35 : excerptHit || focus ? 29 : 12
     strongestMatch = Math.max(strongestMatch, entityPoints + (event ? 8 : 0))
   }
 
-  const time = freshness(item, now)
-  const quality = sourceQuality[item.kind.trim().toUpperCase()]
-  let score = 32 + time.points + (quality?.points ?? 0) + strongestMatch
-  score += Math.min(6, Math.max(0, topicIds.length - 1) * 3)
-  if (quality) reasons.push(quality.label)
-  reasons.push(time.reason)
+  return { text, topicIds, reasons, strongestMatch, excluded: false }
+}
 
-  let preference = 0
-  const positive: string[] = []
-  const negative: string[] = []
-  for (const { key, weight } of signalValues(signals).values()) {
-    const isSource = key.startsWith(sourcePrefix)
+export function matchesTopic(topic: Topic) {
+  const rules = [prepareTopic(topic)]
+  return (item: Candidate) => topic.enabled && matchTopics(item, rules).topicIds.length > 0
+}
+
+/** Prepare the user's rules and preference terms once per query, never once per article. */
+export function prepareEvaluation(topics: Topic[], signals: Signal[], now: number) {
+  const rules = topics.filter(topic => topic.enabled).map(prepareTopic)
+  const preferences = Array.from(signalValues(signals).values(), ({ key, weight }) => {
     const term = keywordTerm(key)
-    const matches = isSource ? key.slice(sourcePrefix.length) === item.sourceId : contains(text, term)
-    if (!matches) continue
-    preference += weight
-    const matched = isSource ? `${sourcePrefix}${item.sourceName || item.sourceId}` : term
-    const list = weight > 0 ? positive : negative
-    list.push(matched)
-  }
-  score += clamp(preference, -12, 12)
-  if (positive.length) reasons.push(`偏好加权：${positive.slice(0, 3).join('、')}`)
-  if (negative.length) reasons.push(`偏好降权：${negative.slice(0, 3).join('、')}`)
+    return { key, weight, isSource: key.startsWith(sourcePrefix), term, word: fold(term) }
+  })
+  return (item: Candidate, offTopic?: ReadonlySet<string>) => {
+    const { text, topicIds, reasons, strongestMatch, excluded } = matchTopics(item, rules, offTopic)
+    if (excluded) return { topicIds, score: 0, excluded, reasons }
+    const time = freshness(item, now)
+    const quality = sourceQuality[item.kind.trim().toUpperCase()]
+    let score = 32 + time.points + (quality?.points ?? 0) + strongestMatch
+    score += Math.min(6, Math.max(0, topicIds.length - 1) * 3)
+    if (quality) reasons.push(quality.label)
+    reasons.push(time.reason)
 
-  if (!enabled.length) reasons.push('公开更新，无启用订阅')
-  else if (!topicIds.length) {
-    score = Math.min(39, score - 15)
-    reasons.push('未匹配启用订阅，降低排序')
+    let preference = 0
+    const positive: string[] = []
+    const negative: string[] = []
+    for (const { key, weight, isSource, term, word } of preferences) {
+      const matches = isSource ? key.slice(sourcePrefix.length) === item.sourceId : containsWord(text, word)
+      if (!matches) continue
+      preference += weight
+      const matched = isSource ? `${sourcePrefix}${item.sourceName || item.sourceId}` : term
+      const list = weight > 0 ? positive : negative
+      list.push(matched)
+    }
+    score += clamp(preference, -12, 12)
+    if (positive.length) reasons.push(`偏好加权：${positive.slice(0, 3).join('、')}`)
+    if (negative.length) reasons.push(`偏好降权：${negative.slice(0, 3).join('、')}`)
+
+    if (!rules.length) reasons.push('公开更新，无启用订阅')
+    else if (!topicIds.length) {
+      score = Math.min(39, score - 15)
+      reasons.push('未匹配启用订阅，降低排序')
+    }
+    if (
+      /^(?:rumor|rumour|unconfirmed|传闻|未证实)$/iu.test(item.kind.trim()) ||
+      rumorAttribution.test(text) ||
+      rumorTerms.some(term => containsWord(text, term))
+    ) {
+      score = Math.min(44, score - 18)
+      reasons.push('标题或摘要含传闻／未证实标记，降低排序')
+    }
+    return { topicIds, score: Math.round(clamp(score, 0, 100)), excluded: false, reasons }
   }
-  if (
-    /^(?:rumor|rumour|unconfirmed|传闻|未证实)$/iu.test(item.kind.trim()) ||
-    rumorAttribution.test(text) ||
-    rumorTerms.some(term => contains(text, term))
-  ) {
-    score = Math.min(44, score - 18)
-    reasons.push('标题或摘要含传闻／未证实标记，降低排序')
-  }
-  return { topicIds, score: Math.round(clamp(score, 0, 100)), excluded: false, reasons }
+}
+
+export function evaluate(
+  item: Candidate,
+  topics: Topic[],
+  signals: Signal[],
+  now: number,
+  offTopic?: ReadonlySet<string>,
+) {
+  return prepareEvaluation(topics, signals, now)(item, offTopic)
 }
 
 const stopWords = new Set([

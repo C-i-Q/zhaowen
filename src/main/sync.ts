@@ -14,11 +14,12 @@ import { SearchError } from './search.ts'
 import type { Library } from './library.ts'
 import type { Cursor } from './storage.ts'
 import { academicUrl, parseWorks } from './academic.ts'
+import { communityFeed } from './community-feeds.ts'
 import { repositoryName } from '../shared/release.ts'
 
 /** Only deliberate, user-facing messages may cross the IPC boundary. */
 export class PublicError extends Error {}
-class SourceError extends PublicError {
+export class SourceError extends PublicError {
   status: SourceStatus
   retryAt?: number
   constructor(status: SourceStatus, message: string, retryAt?: number) {
@@ -58,13 +59,15 @@ function failed(error: unknown, now: number): Pick<Source, 'status' | 'message' 
   return { status: 'failed', message: '来源内容无法读取，请检查订阅格式和访问权限。' }
 }
 type Progress = (label: string, done: number, total: number) => void
-type TopicSearch = (source: Source, signal?: AbortSignal) => Promise<FeedItem[]>
+export type SearchBatch = { items: FeedItem[]; partial?: SearchError }
+type TopicSearch = (source: Source, signal?: AbortSignal) => Promise<SearchBatch>
 export type Collection = {
   succeeded: number
   failed: number
   added: number
   changed: string[]
   newIds: string[]
+  metadataChanged?: boolean
 }
 
 /** Serialize calls per host (including discovery) and keep arXiv requests at least 3 s apart. */
@@ -95,6 +98,40 @@ class HostQueue {
 }
 
 const hosts = new HostQueue()
+
+/** Apply the same host cooldown to a community feed and its on-demand replies. */
+export function communityRequest(
+  db: Library,
+  id: string,
+  url: string,
+  now: number,
+  signal: AbortSignal | undefined,
+  work: () => Promise<HttpResult>,
+) {
+  return hosts.use(url, signal, async () => {
+    const key = `communityRetry:${new URL(url).hostname}`
+    const enabled = () => db.source(id)?.enabled
+    if (!enabled()) throw new SourceError('disabled', '来源已停用。')
+    const until = db.get<number>(key)
+    if (until && until > now) throw new SourceError('limited', '平台正在限流，请稍后再试。', until)
+    const response = await work()
+    signal?.throwIfAborted()
+    if (!enabled()) throw new SourceError('disabled', '来源已停用。')
+    if (response.status === 429) {
+      try {
+        checkHttp(response, now)
+      } catch (error) {
+        if (error instanceof SourceError) db.set(key, error.retryAt)
+        throw error
+      }
+    }
+    return response
+  })
+}
+
+function isCommunity(s: Source) {
+  return s.kind === 'D' || s.kind === 'E'
+}
 export class Collector {
   private db: Library
   private send: typeof request
@@ -104,7 +141,7 @@ export class Collector {
     this.send = send
     this.search = search
   }
-  private fetch(url: string, cursor?: Cursor, signal?: AbortSignal) {
+  private fetch(url: string, cursor?: Cursor, signal?: AbortSignal, source?: Source, now = Date.now()) {
     const headers: Record<string, string> = {
       Accept:
         'application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml, text/html;q=0.7, */*;q=0.2',
@@ -116,15 +153,19 @@ export class Collector {
     if (cursor?.etag) headers['If-None-Match'] = cursor.etag
     if (cursor?.modified) headers['If-Modified-Since'] = cursor.modified
     contentUrl(url)
-    return hosts.use(url, signal, () =>
-      this.send(url, {
+    const work = () => {
+      if (source && !this.db.source(source.id)?.enabled) throw new SourceError('disabled', '来源已停用。')
+      return this.send(url, {
         headers,
         signal,
-        timeoutMs: 15_000,
+        timeoutMs: new URL(url).origin === 'https://www.v2ex.com' ? 5500 : 15_000,
         maxBytes: 4 * 1024 * 1024,
         redirectAllowed: anonymousUrl,
-      }),
-    )
+      })
+    }
+    return source && isCommunity(source)
+      ? communityRequest(this.db, source.id, url, now, signal, work)
+      : hosts.use(url, signal, work)
   }
   async inspect(input: string, signal?: AbortSignal): Promise<Inspection> {
     const url = publicUrl(input.trim()).href
@@ -173,14 +214,19 @@ export class Collector {
   private async update(s: Source, now: number, signal?: AbortSignal) {
     const previous = this.db.cursor(s.id)
     let items: FeedItem[]
+    let partial: SearchError | undefined
     let response: HttpResult | undefined
     if (s.kind === 'H') {
       if (!this.search) throw new SourceError('needsConfig', '请先配置搜索服务。')
-      items = await this.search(s, signal)
+      const batch = await this.search(s, signal)
+      items = batch.items
+      partial = batch.partial
     } else {
       const openalex = s.academic?.engine === 'openalex'
       const url = openalex ? academicUrl(s.academic!.query, now) : s.url
-      response = await this.fetch(url, openalex ? undefined : previous, signal)
+      response = await this.fetch(url, openalex ? undefined : previous, signal, s, now)
+      signal?.throwIfAborted()
+      if (!this.db.source(s.id)?.enabled) throw new SourceError('disabled', '来源已停用。')
       if (response.status === 304 && (previous?.etag || previous?.modified)) {
         this.db.transaction(() => {
           this.db.setCursor(s.id, { ...previous, checked: now })
@@ -195,10 +241,14 @@ export class Collector {
         return
       }
       checkHttp(response, now)
-      items = openalex ? parseWorks(response.text(), now) : parseFeed(response.text(), response.url, now)
+      items = openalex
+        ? parseWorks(response.text(), now)
+        : s.kind === 'D' || s.kind === 'E'
+          ? communityFeed(s.id, response.text(), response.url)
+          : parseFeed(response.text(), response.url, now)
     }
     signal?.throwIfAborted()
-    if (!this.db.source(s.id)) return
+    if (!this.db.source(s.id)?.enabled) throw new SourceError('disabled', '来源已停用。')
     if (!items.length) {
       this.db.changeSource(s.id, {
         status: 'empty',
@@ -230,20 +280,29 @@ export class Collector {
         latest: Math.max(latest ?? 0, ...dates) || undefined,
         checked: now,
       }
-      this.db.setCursor(s.id, cursor)
+      if (!partial) this.db.setCursor(s.id, cursor)
       const message =
         result.added > 0
           ? `新增 ${result.added} 件事`
           : result.changed.length
             ? `更新 ${result.changed.length} 件事`
             : '没有新增内容'
-      this.db.changeSource(s.id, {
-        status: result.changed.length ? 'success' : 'unchanged',
-        message,
-        lastSuccess: now,
-        count: result.accepted,
-        retryAt: undefined,
-      })
+      this.db.changeSource(
+        s.id,
+        partial
+          ? {
+              ...failed(partial, now),
+              message: `已保留 ${result.accepted} 条，部分检索未完成。${partial.message}`,
+              count: result.accepted,
+            }
+          : {
+              status: result.changed.length ? 'success' : 'unchanged',
+              message,
+              lastSuccess: now,
+              count: result.accepted,
+              retryAt: undefined,
+            },
+      )
       return result
     })
   }
@@ -256,7 +315,10 @@ export class Collector {
       while (todo.length && !signal?.aborted) {
         const source = todo.shift()!
         const current = this.db.source(source.id)
-        if (!current) continue
+        if (!current?.enabled) {
+          done++
+          continue
+        }
         progress?.(current.name, done, total)
         if (current.retryAt && current.retryAt > now) {
           out.failed++
@@ -267,6 +329,7 @@ export class Collector {
         try {
           const result = await this.update(current, now, signal)
           if (result) {
+            if (result.metadataChanged) out.metadataChanged = true
             out.added += result.added
             out.changed.push(...result.changed)
             out.newIds.push(...result.newIds)
@@ -274,6 +337,11 @@ export class Collector {
           out.succeeded++
         } catch (error) {
           if (signal?.aborted) break
+          if (
+            (error instanceof SourceError && error.status === 'disabled') ||
+            !this.db.source(current.id)?.enabled
+          )
+            continue
           this.db.changeSource(current.id, { ...failed(error, now), count: 0 })
           out.failed++
         } finally {

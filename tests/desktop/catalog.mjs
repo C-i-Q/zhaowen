@@ -24,8 +24,8 @@ function validLink(origin, engine) {
 
 async function checkCatalog(db) {
   assert.ok(
-    catalog.length === 18 && new Set(catalog.map(source => source.id)).size === 18,
-    '内置来源应有 18 个不同 ID。',
+    catalog.length === 30 && new Set(catalog.map(source => source.id)).size === catalog.length,
+    '内置来源应有 30 个不同 ID。',
   )
   const sources = catalog.map(entry => {
     const source = db.source(entry.id)
@@ -48,7 +48,8 @@ async function checkCatalog(db) {
     sources.push(source)
   }
 
-  // Explicitly check even disabled catalog entries without changing their enabled flag.
+  // This is an in-memory acceptance database. Enable all entries here only.
+  for (const s of sources) if (!s.enabled) db.changeSource(s.id, { enabled: true })
   const now = Date.now()
   const collection = await new Collector(db).run(sources, now)
   const origins = db.stories({ limit: -1 }, now).flatMap(story => story.origins)

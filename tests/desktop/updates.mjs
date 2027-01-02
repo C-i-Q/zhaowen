@@ -82,6 +82,22 @@ export async function runUpdateBadge(executablePath) {
     await dialog.getByText('新版本 v999.2.0', { exact: true }).waitFor()
     await dialog.getByText('隔离测试：<strong>新版本说明</strong>。', { exact: true }).waitFor()
     assert.equal(await dialog.locator('.release-note strong').count(), 0)
+    const manual = dialog.getByRole('button', { name: '打开 GitHub 发布页', exact: true })
+    assert.equal(await manual.count(), 1, '已确认有新版本时应能手动查看绑定仓库的发布页')
+    // Intercept the system boundary in this disposable app. Do not open a browser.
+    await app.evaluate(({ shell }) => {
+      const opened = []
+      const intercept = async url => {
+        opened.push(url)
+      }
+      shell.openExternal = intercept
+      if (shell.openExternal !== intercept) throw Error('未能隔离系统打开操作')
+      globalThis.testReleaseUrls = opened
+    })
+    await manual.click()
+    assert.deepEqual(await app.evaluate(() => globalThis.testReleaseUrls), [
+      `https://github.com/${repo}/releases/latest`,
+    ])
     assert.equal((await win.evaluate(() => window.zhaowen.state())).notices.find(n => n.update).read, true)
     await win.keyboard.press('Escape')
     await win.getByRole('dialog', { name: '提醒中心' }).waitFor()

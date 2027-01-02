@@ -101,7 +101,24 @@ export type Story = {
 }
 export type Action = 'read' | 'save' | 'track' | 'dismiss'
 export type Mode = 'home' | 'saved' | 'history' | 'tracked' | 'search' | 'dismissed'
-export type Query = { mode?: Mode; q?: string; topicId?: string; offset?: number; limit?: number }
+export type Query = {
+  mode?: Mode
+  q?: string
+  topicId?: string
+  unreadOnly?: boolean
+  after?: { id: string; sort: number }
+  offset?: number
+  limit?: number
+}
+export type Reply = { author: string; text: string; time?: number }
+export type Discussion = {
+  platform: string
+  status: 'ready' | 'external' | 'offline' | 'disabled' | 'limited' | 'denied' | 'failed'
+  comments: Reply[]
+  post?: { author: string; text: string }
+  fetchedAt?: number
+  message?: string
+}
 export type Edition = { featured: Story[]; quick: Story[]; more: Story[] }
 export type BriefEntry = {
   id: string
@@ -147,6 +164,7 @@ export type Preferences = {
   intervalMinutes: number
   toTray: boolean
   autoRefresh: boolean
+  publicProxy: 'direct' | 'fallback' | 'system'
   morning: string
   evening: string
   eveningEnabled: boolean
@@ -162,9 +180,12 @@ export type Preferences = {
   fast: Provider
   search: SearchConfig
   analyzeLimit: number
+  ecnuQuick: boolean
   autoTranslate: boolean
 }
 export const ecnuBase = 'https://chat.ecnu.edu.cn/open/api/v1'
+export const isEcnuPlus = (cfg: Provider) =>
+  !cfg.local && cfg.baseUrl.trim().replace(/\/+$/, '') === ecnuBase && cfg.model.trim() === 'ecnu-plus'
 export const defaultProvider: Provider = { baseUrl: ecnuBase, model: 'ecnu-plus', enabled: false, local: false }
 export const defaults: Preferences = {
   onboarded: false,
@@ -172,6 +193,7 @@ export const defaults: Preferences = {
   intervalMinutes: 60,
   toTray: true,
   autoRefresh: true,
+  publicProxy: 'fallback',
   morning: '08:00',
   evening: '18:00',
   eveningEnabled: false,
@@ -186,6 +208,7 @@ export const defaults: Preferences = {
   split: false,
   fast: { ...defaultProvider },
   analyzeLimit: 0,
+  ecnuQuick: true,
   autoTranslate: true,
   search: { engine: 'bing', endpoint: '', enabled: false, days: 7 },
 }
@@ -211,6 +234,9 @@ export type Runtime = {
   report?: SyncReport
   lastSuccess?: number
   offline: boolean
+  /** Transient notifications for committed data, never part of the saved report. */
+  collected?: boolean
+  translatedIds?: string[]
 }
 export type State = {
   prefs: Preferences

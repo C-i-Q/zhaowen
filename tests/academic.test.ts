@@ -8,6 +8,7 @@ const now = new Date(2027, 0, 2, 10).getTime()
 test('内置人工智能分类使用 arXiv 公开 Atom，按提交时间请求近期十篇预印本并保留原页', async t => {
   const db = new Library(':memory:')
   t.after(() => db.close())
+  db.changeSource('arxiv-cs-ai', { enabled: true })
   const source = db.source('arxiv-cs-ai')!
   const endpoint = new URL(source.url)
   assert.equal(endpoint.origin, 'https://export.arxiv.org')

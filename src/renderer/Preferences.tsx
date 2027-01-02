@@ -68,6 +68,7 @@ function General({ state, perform, refresh }: PanelProps) {
         | 'intervalMinutes'
         | 'toTray'
         | 'autoRefresh'
+        | 'publicProxy'
         | 'notifications'
         | 'important'
         | 'images'
@@ -104,6 +105,24 @@ function General({ state, perform, refresh }: PanelProps) {
                 {n < 60 ? n + ' 分钟' : n / 60 + ' 小时'}
               </option>
             ))}
+          </select>
+        </label>
+        <label className="setting-row">
+          <div>
+            <b>公开资讯连接方式</b>
+            <p className="hint">
+              HTTPS 订阅、社区帖子与评论、配图和 Bing 可使用 Windows 设置的本机 HTTP
+              代理。模型和付费搜索保持直连。
+            </p>
+          </div>
+          <select
+            aria-label="公开资讯连接方式"
+            value={p.publicProxy}
+            onChange={e => void save({ publicProxy: e.target.value as Prefs['publicProxy'] })}
+          >
+            <option value="fallback">直连失败时用代理</option>
+            <option value="system">优先用系统代理</option>
+            <option value="direct">仅直连</option>
           </select>
         </label>
         <Toggle
